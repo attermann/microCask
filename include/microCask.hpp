@@ -3,7 +3,7 @@
 //
 // The MIT License (MIT)
 //
-// Copyright(c) 2023, Damien Feneyrou <dfeneyrou@gmail.com>
+// Copyright(c) 2026, Damien Feneyrou anbd Chad Attermann
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files(the "Software"), to deal
@@ -76,10 +76,15 @@ int main(int argc, char** argv)
 
 #else
 
-// Linux
-#include <fcntl.h>     // OS open
+// Linux/MCU
+#include <stdlib.h>     // malloc
+#if !defined(ARDUINO)
 #include <sys/mman.h>  // mmap
-#include <unistd.h>    // process ID
+#include <unistd.h>    // process ID (getpid)
+#include <fcntl.h>     // ::open
+#else
+#include <malloc.h>
+#endif
 
 #endif
 
@@ -92,13 +97,46 @@ int main(int argc, char** argv)
 #include <cassert>
 #include <chrono>
 #include <climits>
-#include <condition_variable>
 #include <cstdarg>  // va_args for logging
 #include <cstring>
-#include <filesystem>
 #include <functional>  // for std::function
+
+#if !defined(ARDUINO)
 #include <mutex>
 #include <thread>
+#include <condition_variable>
+#include <sys/stat.h>
+#include <dirent.h>
+#else
+// On Arduino platforms that ship std::mutex (ESP32/FreeRTOS), include it normally.
+// On platforms without it (nRF52 Adafruit BSP), provide a no-op stub.
+#if defined(PLATFORM_ESP32)
+#include <mutex>
+#else
+// No-op mutex stubs for single-threaded Arduino targets (e.g. nRF52 Adafruit BSP)
+namespace std {
+struct mutex {
+    void lock()   {}
+    void unlock() {}
+    bool try_lock() { return true; }
+};
+template<typename M>
+struct lock_guard {
+    explicit lock_guard(M&) {}
+    ~lock_guard()           {}
+    lock_guard(const lock_guard&) = delete;
+    lock_guard& operator=(const lock_guard&) = delete;
+};
+template<typename M>
+struct unique_lock {
+    explicit unique_lock(M&) {}
+    ~unique_lock()           {}
+    void lock()   {}
+    void unlock() {}
+};
+}  // namespace std
+#endif  // PLATFORM_ESP32
+#endif  // ARDUINO
 
 // String and vector primitive can be overriden by custom implementation with same interface
 #ifndef lcString
@@ -108,6 +146,65 @@ int main(int argc, char** argv)
 #ifndef lcVector
 #include <vector>
 #define lcVector std::vector
+#endif
+
+// MCU sizing macros — override before including this header to change defaults
+#if defined(ARDUINO)
+  #ifndef LITECASK_KEY_STORAGE_BYTES
+    #define LITECASK_KEY_STORAGE_BYTES (64UL * 1024UL)
+  #endif
+  #ifndef LITECASK_WRITE_BUFFER_BYTES
+    #define LITECASK_WRITE_BUFFER_BYTES (4UL * 1024UL)
+  #endif
+  #ifndef LITECASK_DEFAULT_CACHE_BYTES
+    #define LITECASK_DEFAULT_CACHE_BYTES 0UL
+  #endif
+  #ifndef LITECASK_KEY_DIR_ENTRIES
+    #define LITECASK_KEY_DIR_ENTRIES 256UL
+  #endif
+  #ifndef LITECASK_DATA_FILE_MAX_BYTES
+    #define LITECASK_DATA_FILE_MAX_BYTES 65536UL
+    //#define LITECASK_DATA_FILE_MAX_BYTES 8192UL
+  #endif
+  #ifndef LITECASK_ALLOC_GRANULARITY
+    #define LITECASK_ALLOC_GRANULARITY 65536UL
+    //#define LITECASK_ALLOC_GRANULARITY 8192UL
+  #endif
+  #define LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE
+#else
+  #ifndef LITECASK_KEY_STORAGE_BYTES
+    #define LITECASK_KEY_STORAGE_BYTES ((uint64_t)16384 * 1024 * 1024)
+  #endif
+  #ifndef LITECASK_WRITE_BUFFER_BYTES
+    #define LITECASK_WRITE_BUFFER_BYTES 100000UL
+  #endif
+  #ifndef LITECASK_DEFAULT_CACHE_BYTES
+    #define LITECASK_DEFAULT_CACHE_BYTES (256UL * 1024UL * 1024UL)
+  #endif
+  #ifndef LITECASK_KEY_DIR_ENTRIES
+    #define LITECASK_KEY_DIR_ENTRIES 16384UL
+  #endif
+  #ifndef LITECASK_DATA_FILE_MAX_BYTES
+    #define LITECASK_DATA_FILE_MAX_BYTES 65536UL
+  #endif
+  #ifndef LITECASK_ALLOC_GRANULARITY
+    #define LITECASK_ALLOC_GRANULARITY 65536UL
+  #endif
+#endif
+
+// C++14 compatibility: LITECASK_MAYBE_UNUSED attribute
+#if defined(__GNUC__) || defined(__clang__)
+  #define LITECASK_MAYBE_UNUSED __attribute__((unused))
+#else
+  #define LITECASK_MAYBE_UNUSED
+#endif
+
+// Threading: on Arduino, disable background threads; call processBackground() from loop() instead
+#if defined(ARDUINO)
+  #define LITECASK_NO_THREADS
+  #define LITECASK_YIELD()
+#else
+  #define LITECASK_YIELD() std::this_thread::yield()
 #endif
 
 // Select the standard shared_mutex or the more performant custom one (default). Follow the definition for more information.
@@ -147,10 +244,43 @@ int main(int argc, char** argv)
 #define LITECASK_ATTRIBUTE_NO_SANITIZE_THREAD
 #endif
 
+// ==========================================================================================
+// Filesystem adapter — inject your own before calling Datastore::open().
+// All paths are null-terminated C strings.
+// On desktop/ESP32-Arduino-VFS, use the built-in detail::makePosixAdapter().
+// ==========================================================================================
+
+struct LcFsAdapter {
+    using FileHandle = intptr_t;
+    static constexpr FileHandle InvalidHandle = -1;
+
+    // ── File operations ──────────────────────────────────────────────────────────
+    /// Open file. write=false → read-only ("rb"); write=true → read/write/append ("a+b").
+    FileHandle (*fileOpen)(const char* path, bool write);
+    void       (*fileClose)(FileHandle fh);
+    /// Read `len` bytes from absolute `offset`. Returns false on error.
+    bool       (*fileRead)(FileHandle fh, uint32_t offset, void* buf, uint32_t len);
+    /// Append/write `len` bytes. Returns false on error.
+    bool       (*fileWrite)(FileHandle fh, const void* buf, uint32_t len);
+    void       (*fileFlush)(FileHandle fh);
+    uint32_t   (*fileSize)(FileHandle fh);
+
+    // ── Filesystem operations ─────────────────────────────────────────────────────
+    bool    (*fsExists)(const char* path);
+    bool    (*fsMkdirs)(const char* path);
+    bool    (*fsRename)(const char* from, const char* to);
+    bool    (*fsRemove)(const char* path);
+    int64_t (*fsPathSize)(const char* path);   // file size without opening; -1 on error
+    bool    (*fsIsDirectory)(const char* path);
+
+    /// List entries in directory, calling callback(name, isDir, ctx) for each.
+    void    (*fsListDir)(const char* path,
+                         void (*callback)(const char* name, bool isDir, void* ctx),
+                         void* ctx);
+};
+
 namespace litecask
 {
-
-namespace fs = std::filesystem;
 
 // ==========================================================================================
 // Definitions
@@ -175,47 +305,73 @@ enum class Status {
 };
 
 struct DatastoreCounters {
+    DatastoreCounters() = default;
+    // Atomics are not copyable; provide explicit copy constructor that reads values
+    DatastoreCounters(const DatastoreCounters& o)
+        : openCallQty(o.openCallQty.load()), openCallFailedQty(o.openCallFailedQty.load()),
+          closeCallQty(o.closeCallQty.load()), closeCallFailedQty(o.closeCallFailedQty.load()),
+          putCallQty(o.putCallQty.load()), putCallFailedQty(o.putCallFailedQty.load()),
+          removeCallQty(o.removeCallQty.load()), removeCallNotFoundQty(o.removeCallNotFoundQty.load()),
+          removeCallFailedQty(o.removeCallFailedQty.load()), getCallQty(o.getCallQty.load()),
+          getCallNotFoundQty(o.getCallNotFoundQty.load()), getCallCorruptedQty(o.getCallCorruptedQty.load()),
+          getCallFailedQty(o.getCallFailedQty.load()), getWriteBufferHitQty(o.getWriteBufferHitQty.load()),
+          getCacheHitQty(o.getCacheHitQty.load()), queryCallQty(o.queryCallQty.load()),
+          queryCallFailedQty(o.queryCallFailedQty.load()), dataFileCreationQty(o.dataFileCreationQty.load()),
+          dataFileMaxQty(o.dataFileMaxQty.load()), activeDataFileSwitchQty(o.activeDataFileSwitchQty.load()),
+          indexArrayCleaningQty(o.indexArrayCleaningQty.load()), indexArrayCleanedEntries(o.indexArrayCleanedEntries.load()),
+          mergeCycleQty(o.mergeCycleQty.load()), mergeCycleWithMergeQty(o.mergeCycleWithMergeQty.load()),
+          mergeGainedDataFileQty(o.mergeGainedDataFileQty.load()), mergeGainedBytes(o.mergeGainedBytes.load()),
+          hintFileCreatedQty(o.hintFileCreatedQty.load()) {}
+    DatastoreCounters& operator=(const DatastoreCounters&) = delete;
+
     // API calls
-    std::atomic<uint64_t> openCallQty           = 0;
-    std::atomic<uint64_t> openCallFailedQty     = 0;
-    std::atomic<uint64_t> closeCallQty          = 0;
-    std::atomic<uint64_t> closeCallFailedQty    = 0;
-    std::atomic<uint64_t> putCallQty            = 0;
-    std::atomic<uint64_t> putCallFailedQty      = 0;
-    std::atomic<uint64_t> removeCallQty         = 0;
-    std::atomic<uint64_t> removeCallNotFoundQty = 0;
-    std::atomic<uint64_t> removeCallFailedQty   = 0;
-    std::atomic<uint64_t> getCallQty            = 0;
-    std::atomic<uint64_t> getCallNotFoundQty    = 0;
-    std::atomic<uint64_t> getCallCorruptedQty   = 0;
-    std::atomic<uint64_t> getCallFailedQty      = 0;
-    std::atomic<uint64_t> getWriteBufferHitQty  = 0;
-    std::atomic<uint64_t> getCacheHitQty        = 0;
-    std::atomic<uint64_t> queryCallQty          = 0;
-    std::atomic<uint64_t> queryCallFailedQty    = 0;
+    std::atomic<uint64_t> openCallQty           {0};
+    std::atomic<uint64_t> openCallFailedQty     {0};
+    std::atomic<uint64_t> closeCallQty          {0};
+    std::atomic<uint64_t> closeCallFailedQty    {0};
+    std::atomic<uint64_t> putCallQty            {0};
+    std::atomic<uint64_t> putCallFailedQty      {0};
+    std::atomic<uint64_t> removeCallQty         {0};
+    std::atomic<uint64_t> removeCallNotFoundQty {0};
+    std::atomic<uint64_t> removeCallFailedQty   {0};
+    std::atomic<uint64_t> getCallQty            {0};
+    std::atomic<uint64_t> getCallNotFoundQty    {0};
+    std::atomic<uint64_t> getCallCorruptedQty   {0};
+    std::atomic<uint64_t> getCallFailedQty      {0};
+    std::atomic<uint64_t> getWriteBufferHitQty  {0};
+    std::atomic<uint64_t> getCacheHitQty        {0};
+    std::atomic<uint64_t> queryCallQty          {0};
+    std::atomic<uint64_t> queryCallFailedQty    {0};
     // Data files
-    std::atomic<uint64_t> dataFileCreationQty     = 0;
-    std::atomic<uint64_t> dataFileMaxQty          = 0;
-    std::atomic<uint64_t> activeDataFileSwitchQty = 0;
+    std::atomic<uint64_t> dataFileCreationQty     {0};
+    std::atomic<uint64_t> dataFileMaxQty          {0};
+    std::atomic<uint64_t> activeDataFileSwitchQty {0};
     // Index
-    std::atomic<uint64_t> indexArrayCleaningQty    = 0;
-    std::atomic<uint64_t> indexArrayCleanedEntries = 0;
+    std::atomic<uint64_t> indexArrayCleaningQty    {0};
+    std::atomic<uint64_t> indexArrayCleanedEntries {0};
     // Maintenance (merge / compaction)
-    std::atomic<uint64_t> mergeCycleQty          = 0;
-    std::atomic<uint64_t> mergeCycleWithMergeQty = 0;
-    std::atomic<uint64_t> mergeGainedDataFileQty = 0;
-    std::atomic<uint64_t> mergeGainedBytes       = 0;
-    std::atomic<uint64_t> hintFileCreatedQty     = 0;
+    std::atomic<uint64_t> mergeCycleQty          {0};
+    std::atomic<uint64_t> mergeCycleWithMergeQty {0};
+    std::atomic<uint64_t> mergeGainedDataFileQty {0};
+    std::atomic<uint64_t> mergeGainedBytes       {0};
+    std::atomic<uint64_t> hintFileCreatedQty     {0};
 };
 
 struct ValueCacheCounters {
-    std::atomic<uint64_t> insertCallQty          = 0;
-    std::atomic<uint64_t> getCallQty             = 0;
-    std::atomic<uint64_t> removeCallQty          = 0;
-    std::atomic<uint32_t> currentInCacheValueQty = 0;
-    std::atomic<uint64_t> hitQty                 = 0;
-    std::atomic<uint64_t> missQty                = 0;
-    std::atomic<uint64_t> evictedQty             = 0;
+    ValueCacheCounters() = default;
+    ValueCacheCounters(const ValueCacheCounters& o)
+        : insertCallQty(o.insertCallQty.load()), getCallQty(o.getCallQty.load()),
+          removeCallQty(o.removeCallQty.load()), currentInCacheValueQty(o.currentInCacheValueQty.load()),
+          hitQty(o.hitQty.load()), missQty(o.missQty.load()), evictedQty(o.evictedQty.load()) {}
+    ValueCacheCounters& operator=(const ValueCacheCounters&) = delete;
+
+    std::atomic<uint64_t> insertCallQty          {0};
+    std::atomic<uint64_t> getCallQty             {0};
+    std::atomic<uint64_t> removeCallQty          {0};
+    std::atomic<uint32_t> currentInCacheValueQty {0};
+    std::atomic<uint64_t> hitQty                 {0};
+    std::atomic<uint64_t> missQty                {0};
+    std::atomic<uint64_t> evictedQty             {0};
 };
 
 struct DataFileStats {
@@ -236,11 +392,11 @@ struct Config {
     //   It implicitely limits the maximum size of the database as there can be at most 65535 data files.
     //   Bigger data files make the total size bigger (up to 65535*4GB = 281 TiB)
     //   Smaller data files make the merge time shorter
-    uint32_t dataFileMaxBytes = 100'000'000;
+    uint32_t dataFileMaxBytes = LITECASK_DATA_FILE_MAX_BYTES;
     //   'mergeCyclePeriodMs' defines the merge period for the database, in milliseconds.
     //   This merge cycle first checks if the 'merge' process is needed. If positive, the eligible data files
     //   are selected and compacted into defragmented and smaller files which eventually replace the old ones.
-    uint32_t mergeCyclePeriodMs = 60'000;
+    uint32_t mergeCyclePeriodMs = 60000UL;
     //   'upkeepCyclePeriodMs' defines the upkeep period for the internal structures, in milliseconds.
     //   It copes mainly with the cache eviction and the KeyDir resizing. This latter does not wait the end of
     //   the cycle and start working immediately
@@ -256,12 +412,21 @@ struct Config {
     //   A higher quantity of entries will make the transition finish earlier, at the price of higher spikes of
     //   latency on entry write or update. A too low value could paradoxically induce a forced resizing of the
     //   remaining part of the KeyDir if the next resize arrives before the end of the previous one.
-    uint32_t upkeepKeyDirBatchSize = 100'000;
+    uint32_t upkeepKeyDirBatchSize = 100000UL;
     //   'upkeepValueCacheBatchSize' defines the quantity of cached value entries to update in a row in the LRU.
     //   A higher quantity of entries will make the background task finish earlier, at the price of higher spikes of
     //   latency on entry write or update. A too low value could paradoxically induce a forced task to clean and
     //   evict cached values at inserting time.
     uint32_t upkeepValueCacheBatchSize = 10000;
+    //   'maxAgeSec' defines the maximum age (in seconds) of an entry before it is considered expired.
+    //   Age is computed as (_nowTimeSec - createTimeSec). A value of 0 disables age-based expiry entirely,
+    //   preserving backward-compatible behavior. This replaces the old per-entry static TTL deadline.
+    uint32_t maxAgeSec = 0;
+    //   'maxRecords' defines the maximum number of live entries allowed in the store.
+    //   When the live count exceeds this limit the upkeep cycle automatically prunes the
+    //   oldest entries (by createTimeSec) until the count is within the limit.
+    //   A value of 0 disables record-count limiting entirely.
+    uint32_t maxRecords = 0;
     //   'valueCacheTargetMemoryLoadPercentage' configures the target load for the cache, so that the remaining free space
     //   ensures a performant insertion in the cache. The eviction required to meet this target load is deferred in a
     //   background task. Too low a value wastes cache memory. Too high a value prevent the insertion a new entry because
@@ -278,7 +443,11 @@ struct Config {
     uint32_t mergeTriggerDataFileFragmentationPercentage = 50;
     //   'mergeTriggerDataFileDeadByteThreshold' describes how much data stored for dead keys in a single file will trigger merging.
     //   Increasing the value causes merging to occur less often, whereas decreasing the value causes merging to happen more often.
-    uint32_t mergeTriggerDataFileDeadByteThreshold = 50'000'000;
+#if defined(ARDUINO)
+    uint32_t mergeTriggerDataFileDeadByteThreshold = 8192;
+#else
+    uint32_t mergeTriggerDataFileDeadByteThreshold = 50000000UL;
+#endif
 
     // Merge data file selection
     // =========================
@@ -291,10 +460,18 @@ struct Config {
     //   'mergeSelectDataFileDeadByteThreshold' describes which ratio the minimum amount of data occupied by dead keys
     //   in a file to cause it to be included in the merge.
     //   Note: this value shall be equal or less than the corresponding trigger threshold.
-    uint32_t mergeSelectDataFileDeadByteThreshold = 10'000'000;
+#if defined(ARDUINO)
+    uint32_t mergeSelectDataFileDeadByteThreshold = 2048;
+#else
+    uint32_t mergeSelectDataFileDeadByteThreshold = 10000000UL;
+#endif
     //   'mergeSelectDataFileSmallSizeTheshold' describes the minimum size below which a file is included in the merge.
     //   The purpose is to reduce the quantity of small data files to keep open file quantity low.
-    uint32_t mergeSelectDataFileSmallSizeTheshold = 10'000'000;
+#if defined(ARDUINO)
+    uint32_t mergeSelectDataFileSmallSizeTheshold = 2048;
+#else
+    uint32_t mergeSelectDataFileSmallSizeTheshold = 10000000UL;
+#endif
 };
 
 enum class LogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3, Fatal = 4, None = 5 };
@@ -320,12 +497,24 @@ struct QueryResult {
 // ==========================================================================================
 
 // Thread safety shall be enforced externally
+// Default minimum arena chunk size. Override before including this header if needed.
+// Desktop default is 1 MB (amortises many small allocations); Arduino default is 4 KB
+// (constrained heap — allocate closer to what is actually needed).
+#ifndef LITECASK_ARENA_MIN_ALLOC_CHUNK_BYTES
+#  if defined(ARDUINO)
+#    define LITECASK_ARENA_MIN_ALLOC_CHUNK_BYTES (4 * 1024)
+#  else
+#    define LITECASK_ARENA_MIN_ALLOC_CHUNK_BYTES (1024 * 1024)
+#  endif
+#endif
+
 class ArenaAllocator
 {
    public:
     // 'minAllocChunkBytes' is the performed allocation size if the requested amount is smaller than this value.
     // For efficiency reasons, it should to be several orders of magnitude larger than the typical allocation size
-    ArenaAllocator(size_t minAllocChunkBytes = 1024 * 1024) : _minAllocChunkBytes(minAllocChunkBytes) {}
+    ArenaAllocator(size_t minAllocChunkBytes = LITECASK_ARENA_MIN_ALLOC_CHUNK_BYTES)
+        : _minAllocChunkBytes(minAllocChunkBytes) {}
 
     ~ArenaAllocator()
     {
@@ -380,241 +569,74 @@ namespace  // Local functions namespace
 {
 
 // ==========================================================================================
-// Internal file helper functions
+// Path utility helpers (pure string operations, no I/O)
 // ==========================================================================================
 
-// OS common
-
-enum class OsOpenMode { READ, APPEND };
-
-struct DirEntry {
-    lcString name;
-    bool     isDir;
-};
-
-inline bool
-osGetDirContent(const fs::path& path, lcVector<DirEntry>& entries)
-{
-    entries.clear();
-    std::error_code ec;
-    for (auto const& dirEntryIt : fs::directory_iterator(path, ec)) {
-        if (dirEntryIt.is_regular_file() || dirEntryIt.is_directory()) {
-            entries.push_back(DirEntry{(--(dirEntryIt.path()).end())->string(), dirEntryIt.is_directory()});
-        }
-    }
-    return (!ec);
+// Normalize: ensure path ends with separator
+inline lcString lcPathAddSep(const lcString& p) {
+    if (p.empty() || p.back() == '/') return p;
+    return p + '/';
 }
 
-inline int64_t
-osGetFileSize(const fs::path& path)
-{
-    std::error_code ec;
-    int64_t         fileSize = (int64_t)fs::file_size(path, ec);
-    return ec ? (int64_t)-1 : fileSize;
+// Join two path segments
+inline lcString lcPathJoin(const lcString& dir, const lcString& name) {
+    if (dir.empty()) return name;
+    if (dir.back() == '/') return dir + name;
+    return dir + '/' + name;
 }
 
-inline bool
-osRenameFile(const fs::path& from, const fs::path& to)
-{
-    std::error_code ec;
-    fs::rename(from, to, ec);
-    return (!ec);
+// Return the extension including the leading dot, e.g. ".litecask_data"
+inline lcString lcPathExtension(const lcString& path) {
+    size_t dot = path.rfind('.');
+    size_t sep = path.rfind('/');
+    if (dot == lcString::npos) return "";
+    if (sep != lcString::npos && dot < sep) return "";
+    return path.substr(dot);
 }
 
-inline bool
-osRemoveFile(const fs::path& path)
-{
-    std::error_code ec;
-    return fs::remove(path, ec);
+// Return the filename without its final extension
+inline lcString lcPathStem(const lcString& path) {
+    size_t sep = path.rfind('/');
+    size_t start = (sep == lcString::npos) ? 0 : sep + 1;
+    size_t dot = path.rfind('.');
+    if (dot == lcString::npos || dot < start) return path.substr(start);
+    return path.substr(start, dot - start);
 }
 
-#if defined(_MSC_VER)
-// Windows
-using lcOsFileHandle                   = HANDLE;
-const lcOsFileHandle InvalidFileHandle = INVALID_HANDLE_VALUE;
-
-// UTF-8 -> UTF-16 conversion for interacting with Windows API
-std::wstring
-utf8ToUtf16(const lcString& s)
-{
-    constexpr uint32_t offsetPerTrailingByte[3] = {0x0, 0x3080, 0xE2080};
-    std::wstring       outUtf16;
-    outUtf16.reserve(s.size());
-    const char* cursor   = &s[0];
-    const char* endInput = cursor + s.size();
-    int         trailingBytes;
-
-    while (cursor < endInput) {
-        if (((*cursor) & 0x80) == 0x00)
-            trailingBytes = 0;
-        else if (((*cursor) & 0xE0) == 0xC0)
-            trailingBytes = 1;
-        else if (((*cursor) & 0xF0) == 0xE0)
-            trailingBytes = 2;
-        else {
-            break;
-        }  // Failure, only 16 bits is supported, not 32 bits codepoints
-        if (cursor + trailingBytes >= endInput) { break; }  // Failure due to corrupted input
-
-        uint32_t output = 0;
-        switch (trailingBytes) {
-            case 2:
-                output += *cursor++;
-                output <<= 6;  // fall through
-            case 1:
-                output += *cursor++;
-                output <<= 6;  // fall through
-            case 0:
-                output += *cursor++;
-        }
-        outUtf16.push_back((char16_t)(output - offsetPerTrailingByte[trailingBytes]));
-    }
-
-    return outUtf16;
+// Return full path with extension replaced
+inline lcString lcPathReplaceExtension(const lcString& path, const lcString& newExt) {
+    size_t dot = path.rfind('.');
+    size_t sep = path.rfind('/');
+    if (dot == lcString::npos || (sep != lcString::npos && dot < sep)) return path + newExt;
+    return path.substr(0, dot) + newExt;
 }
 
-// UTF-16 -> UTF-8 conversion for interacting with Windows API
-lcString
-utf16ToUtf8(const std::wstring& s)
-{
-    constexpr uint8_t firstBytes[4] = {0x00, 0x00, 0xC0, 0xE0};
-    lcString          outUtf8;
-    outUtf8.reserve(s.size());
-
-    for (wchar_t codepoint : s) {
-        if ((codepoint >= 0xD800 && codepoint <= 0xDBFF)) break;  // Failure, corrupted input
-        int outSize = (codepoint < 0x80) ? 1 : ((codepoint < 0x800) ? 2 : 3);
-
-        size_t curSize = outUtf8.size();
-        outUtf8.resize(curSize + outSize);
-        switch (outSize) {
-            case 3:
-                outUtf8[curSize + 2] = (uint8_t)((codepoint | 0x80) & 0xBF);
-                codepoint >>= 6;  // fall through
-            case 2:
-                outUtf8[curSize + 1] = (uint8_t)((codepoint | 0x80) & 0xBF);
-                codepoint >>= 6;  // fall through
-            case 1:
-                outUtf8[curSize + 0] = (uint8_t)(codepoint | firstBytes[outSize]);
-        }
-    }
-    return outUtf8;
+// Return just the filename component
+inline lcString lcPathFilename(const lcString& path) {
+    size_t sep = path.rfind('/');
+    if (sep == lcString::npos) return path;
+    return path.substr(sep + 1);
 }
 
-// For "standard" file usage, with userland cache
-inline FILE*
-osFopen(const fs::path& path, const lcString& mode)
-{
-    return _wfopen(utf8ToUtf16(path.string()).c_str(), utf8ToUtf16(mode).c_str());
-}
+// ==========================================================================================
+// Lock file helpers
+// ==========================================================================================
 
-// For the data files live access which requires specific characteristics:  no cache, random read location, always end of file write
-inline lcOsFileHandle
-osOsOpen(const fs::path& path, OsOpenMode mode)
-{
-    if (mode == OsOpenMode::READ) {
-        return CreateFileW((LPCWSTR)utf8ToUtf16(path.string()).c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
-    } else if (mode == OsOpenMode::APPEND) {
-        return CreateFileW((LPCWSTR)utf8ToUtf16(path.string()).c_str(), FILE_APPEND_DATA | GENERIC_READ, FILE_SHARE_READ, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
-    }
-    return InvalidFileHandle;
-}
+#if defined(ARDUINO)
 
-inline bool
-osOsRead(lcOsFileHandle handle, void* buffer, size_t bufferSize, uint32_t fileOffset)
-{
-    DWORD      readBytes;
-    OVERLAPPED overlap = {0};
-    overlap.Offset     = fileOffset;  // Using "overlap" to have a local read offset. Call should be synchronous.
-    bool status        = ReadFile(handle, buffer, (DWORD)bufferSize, &readBytes, &overlap);
-    if (!status && GetLastError() == ERROR_IO_PENDING) { status = GetOverlappedResult(handle, &overlap, &readBytes, TRUE); }
-    return status;
+inline litecask::Status lockDatabase(const lcString& /*dbDirectory*/, const LcFsAdapter& /*fs*/) {
+    return litecask::Status::Ok;
 }
-
-inline bool
-osOsWrite(lcOsFileHandle handle, const void* buffer, size_t bufferSize)
-{
-    DWORD      writtenBytes;
-    OVERLAPPED overlap = {0};
-    overlap.Offset     = 0xFFFFFFFF;  // Using "overlap" to have a local write offset at the end. Call should be synchronous.
-    overlap.OffsetHigh = 0xFFFFFFFF;
-    bool status        = WriteFile(handle, buffer, (DWORD)bufferSize, &writtenBytes, &overlap);
-    if (!status && GetLastError() == ERROR_IO_PENDING) { status = GetOverlappedResult(handle, &overlap, &writtenBytes, TRUE); }
-    return status;
-}
-
-inline void
-osOsClose(lcOsFileHandle handle)
-{
-    CloseHandle(handle);
-}
-
-inline bool
-osIsValidHandle(lcOsFileHandle handle)
-{
-    return (handle != InvalidFileHandle);
+inline litecask::Status unlockDatabase(const lcString& /*dbDirectory*/, const LcFsAdapter& /*fs*/) {
+    return litecask::Status::Ok;
 }
 
 #else
-// Linux
-using lcOsFileHandle                       = int;
-constexpr lcOsFileHandle InvalidFileHandle = -1;
 
-// For "standard" file usage, with userland cache
-inline FILE*
-osFopen(const fs::path& path, const lcString& mode)
+inline litecask::Status
+lockDatabase(const lcString& dbDirectory, const LcFsAdapter& fs)
 {
-    return fopen(path.c_str(), mode.c_str());
-}
-
-// For the data files live access which requires specific characteristics:  no cache, random read location, always end of file write
-inline lcOsFileHandle
-osOsOpen(const lcString& path, OsOpenMode mode)
-{
-    if (mode == OsOpenMode::READ) {
-        return ::open(path.c_str(), O_RDONLY);
-    } else if (mode == OsOpenMode::APPEND) {
-        return ::open(path.c_str(), O_RDWR | O_APPEND | O_TRUNC | O_CREAT, S_IRUSR | S_IWUSR);
-    }
-    return InvalidFileHandle;
-}
-
-inline bool
-osOsRead(lcOsFileHandle handle, void* buffer, size_t bufferSize, uint32_t fileOffset)
-{
-    return (pread(handle, buffer, bufferSize, fileOffset) == (ssize_t)bufferSize);
-}
-
-inline bool
-osOsWrite(lcOsFileHandle handle, const void* buffer, size_t bufferSize)
-{
-    return (write(handle, buffer, bufferSize) == (ssize_t)bufferSize);
-}
-
-inline void
-osOsClose(lcOsFileHandle handle)
-{
-    ::close(handle);
-}
-
-inline bool
-osIsValidHandle(lcOsFileHandle handle)
-{
-    return (handle > InvalidFileHandle);
-}
-
-#endif
-
-// ==========================================================================================
-// Lock file (to ensure that at most 1 process accesses the same database)
-// ==========================================================================================
-
-inline Status
-lockDatabase(const fs::path& dbDirectory)
-{
-    fs::path lockFilename = dbDirectory / "litecask.lockfile";
+    lcString lockFilename = lcPathJoin(dbDirectory, "litecask.lockfile");
 
     int64_t ourPid = getpid();
     char    pidString[32];
@@ -626,23 +648,22 @@ lockDatabase(const fs::path& dbDirectory)
         remainingTryQty--;
 
         // Check the current lock file, if exists
-        if (fs::exists(lockFilename)) {
+        if (fs.fsExists(lockFilename.c_str())) {
             // Read the content
-            FILE* fh = osFopen(lockFilename, "rb");
-            if (!fh) { continue; }
-            size_t length = fread(pidString, 1, sizeof(pidString) - 1, fh);
-            fclose(fh);
-            if (length <= 0 || length >= sizeof(pidString)) { continue; }  // Lock content may not be written yet
-            pidString[length] = 0;
-            int64_t readPid   = strtoll(pidString, nullptr, 10);
-            if (readPid == 0) { continue; }  // Weird case, the written content seems not a hex number, as it should...
+            LcFsAdapter::FileHandle fh = fs.fileOpen(lockFilename.c_str(), false);
+            if (fh == LcFsAdapter::InvalidHandle) { continue; }
+            uint32_t sz = fs.fileSize(fh);
+            bool readOk = (sz > 0 && sz < sizeof(pidString)) ? fs.fileRead(fh, 0, pidString, sz) : false;
+            fs.fileClose(fh);
+            if (!readOk) { continue; }
+            pidString[sz] = 0;
+            int64_t readPid = strtoll(pidString, nullptr, 10);
+            if (readPid == 0) { continue; }
 
-            // Check against the current processes in the system
+            // Check against current processes
 #if defined(_MSC_VER)
-            // Windows: The 'OpenProcess' API allows to check if the process with ID 'readPid' is still alive.
-            // Note: it shall not exit with code "STILL_ACTIVE" (239) for this to work
-            bool   isProcessStillRunning = true;
-            HANDLE hPrevProc             = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, (DWORD)readPid);
+            bool isProcessStillRunning = true;
+            HANDLE hPrevProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, (DWORD)readPid);
             if (hPrevProc == NULL) {
                 isProcessStillRunning = false;
             } else {
@@ -650,65 +671,159 @@ lockDatabase(const fs::path& dbDirectory)
                 if (GetExitCodeProcess(hPrevProc, &cr) == 0 || cr != STILL_ACTIVE) { isProcessStillRunning = false; }
                 CloseHandle(hPrevProc);
             }
-            if (isProcessStillRunning) { return Status::StoreAlreadyInUse; }  // Database is locked by an existing process
+            if (isProcessStillRunning) { return litecask::Status::StoreAlreadyInUse; }
 #else
-            // Linux: Check in the virtual filesystem of the kernel if a process with ID 'ReadPid' is listed
-            lcVector<DirEntry> entries;
-            if (!osGetDirContent("/proc/", entries)) { return Status::BadDiskAccess; }
-            for (const auto& e : entries) {
-                if (!e.isDir) continue;  // We search only directory with the PID as name
-                if (!strcmp(e.name.c_str(), pidString)) { return Status::StoreAlreadyInUse; }  // Database is locked by an existing process
-            }
+            // Linux: list /proc entries
+            struct DirCheckCtx { const char* pidStr; bool found; };
+            DirCheckCtx ctx{pidString, false};
+            fs.fsListDir("/proc/", [](const char* name, bool isDir, void* c) {
+                if (!isDir) return;
+                DirCheckCtx* cc = (DirCheckCtx*)c;
+                if (strcmp(name, cc->pidStr) == 0) cc->found = true;
+            }, &ctx);
+            if (ctx.found) { return litecask::Status::StoreAlreadyInUse; }
 #endif
-
-            // Not a valid lock: we remove it
-            if (!osRemoveFile(lockFilename)) { return Status::BadDiskAccess; }
+            // Not a valid lock: remove it
+            if (!fs.fsRemove(lockFilename.c_str())) { return litecask::Status::BadDiskAccess; }
         }
 
-        FILE* fh = osFopen(lockFilename, "wbx");  // 'x' ensures that the file is created by this call
-        if (!fh) { continue; }
+        // Create the lock file
+        LcFsAdapter::FileHandle fh = fs.fileOpen(lockFilename.c_str(), true);
+        if (fh == LcFsAdapter::InvalidHandle) { continue; }
         snprintf(pidString, sizeof(pidString), "%" PRId64, ourPid);
-        if (fwrite(pidString, 1, strlen(pidString), fh) != (size_t)strlen(pidString)) {
-            fclose(fh);
-            return Status::BadDiskAccess;
-        }
-        fclose(fh);
-        return Status::Ok;
+        bool writeOk = fs.fileWrite(fh, pidString, (uint32_t)strlen(pidString));
+        fs.fileClose(fh);
+        if (!writeOk) { return litecask::Status::BadDiskAccess; }
+        return litecask::Status::Ok;
+    }
 
-    }  // End of retries
-
-    return Status::BadDiskAccess;
+    return litecask::Status::BadDiskAccess;
 }
 
-inline Status
-unlockDatabase(const fs::path& dbDirectory)
+inline litecask::Status
+unlockDatabase(const lcString& dbDirectory, const LcFsAdapter& fs)
 {
-    fs::path lockFilename = dbDirectory / "litecask.lockfile";
-    if (!fs::exists(lockFilename)) { return Status::Ok; }  // Weird, but it is supposed that the lock is no more valid
+    lcString lockFilename = lcPathJoin(dbDirectory, "litecask.lockfile");
+    if (!fs.fsExists(lockFilename.c_str())) { return litecask::Status::Ok; }
 
-    // Sanity: check that it is indeed our lock (the content shall be our PID)
-    // Read the content
     int64_t ourPid = getpid();
     char    pidString[32];
 
-    FILE* fh = osFopen(lockFilename, "rb");
-    if (!fh) { return Status::Ok; }  // Weird case. Anyway, it is then assumed that the lock is no more valid
-    size_t length = fread(pidString, 1, sizeof(pidString) - 1, fh);
-    fclose(fh);
+    LcFsAdapter::FileHandle fh = fs.fileOpen(lockFilename.c_str(), false);
+    if (fh == LcFsAdapter::InvalidHandle) { return litecask::Status::Ok; }
+    uint32_t sz = fs.fileSize(fh);
+    bool readOk = (sz > 0 && sz < sizeof(pidString)) ? fs.fileRead(fh, 0, pidString, sz) : false;
+    fs.fileClose(fh);
 
-    if (length <= 0 || length >= sizeof(pidString)) {
-        return Status::Ok;
-    }  // Weird case. Anyway, it is then assumed that the lock is no more valid
-    pidString[length] = 0;
-    int64_t readPid   = strtoll(pidString, nullptr, 10);
-    if (readPid != ourPid) { return Status::Ok; }  // Weird case. Anyway, it is then assumed that the lock is no more valid
+    if (!readOk) { return litecask::Status::Ok; }
+    pidString[sz] = 0;
+    int64_t readPid = strtoll(pidString, nullptr, 10);
+    if (readPid != ourPid) { return litecask::Status::Ok; }
 
-    // Our lock: we remove it
-    if (!osRemoveFile(lockFilename)) { return Status::BadDiskAccess; }
-    return Status::Ok;
+    if (!fs.fsRemove(lockFilename.c_str())) { return litecask::Status::BadDiskAccess; }
+    return litecask::Status::Ok;
 }
 
+#endif  // !defined(ARDUINO)
+
 }  // namespace
+
+// ==========================================================================================
+// POSIX filesystem adapter (desktop / ESP32 VFS)
+// ==========================================================================================
+
+namespace detail
+{
+
+#if !defined(ARDUINO)
+// Built-in POSIX adapter. Uses stdio FILE* for all I/O.
+// Works on Linux, macOS, and ESP32 Arduino (which provides a POSIX VFS shim).
+inline LcFsAdapter makePosixAdapter()
+{
+    LcFsAdapter a;
+
+    a.fileOpen = [](const char* path, bool write) -> LcFsAdapter::FileHandle {
+        FILE* fp = fopen(path, write ? "a+b" : "rb");
+        return fp ? (LcFsAdapter::FileHandle)(intptr_t)fp : LcFsAdapter::InvalidHandle;
+    };
+    a.fileClose = [](LcFsAdapter::FileHandle fh) {
+        fclose((FILE*)(intptr_t)fh);
+    };
+    a.fileRead = [](LcFsAdapter::FileHandle fh, uint32_t off, void* buf, uint32_t len) -> bool {
+        FILE* fp = (FILE*)(intptr_t)fh;
+        return fseek(fp, (long)off, SEEK_SET) == 0 && fread(buf, 1, len, fp) == len;
+    };
+    a.fileWrite = [](LcFsAdapter::FileHandle fh, const void* buf, uint32_t len) -> bool {
+        return fwrite(buf, 1, len, (FILE*)(intptr_t)fh) == len;
+    };
+    a.fileFlush = [](LcFsAdapter::FileHandle fh) {
+        fflush((FILE*)(intptr_t)fh);
+    };
+    a.fileSize = [](LcFsAdapter::FileHandle fh) -> uint32_t {
+        FILE* fp = (FILE*)(intptr_t)fh;
+        long  pos = ftell(fp);
+        fseek(fp, 0, SEEK_END);
+        uint32_t sz = (uint32_t)ftell(fp);
+        fseek(fp, pos, SEEK_SET);
+        return sz;
+    };
+    a.fsExists = [](const char* p) -> bool {
+        struct stat s;
+        return stat(p, &s) == 0;
+    };
+    a.fsMkdirs = [](const char* path) -> bool {
+        // Create directories recursively
+        char tmp[512];
+        snprintf(tmp, sizeof(tmp), "%s", path);
+        size_t len = strlen(tmp);
+        if (len > 0 && tmp[len - 1] == '/') tmp[--len] = '\0';
+        struct stat st;
+        for (size_t i = 1; i <= len; ++i) {
+            if (tmp[i] == '/' || tmp[i] == '\0') {
+                char c = tmp[i]; tmp[i] = '\0';
+                if (stat(tmp, &st) != 0) {
+#if defined(_MSC_VER)
+                    if (mkdir(tmp) != 0) { return false; }
+#else
+                    if (mkdir(tmp, 0755) != 0) { return false; }
+#endif
+                }
+                tmp[i] = c;
+            }
+        }
+        return true;
+    };
+    a.fsRename = [](const char* from, const char* to) -> bool {
+        return rename(from, to) == 0;
+    };
+    a.fsRemove = [](const char* p) -> bool {
+        return remove(p) == 0;
+    };
+    a.fsPathSize = [](const char* p) -> int64_t {
+        struct stat s;
+        return (stat(p, &s) == 0) ? (int64_t)s.st_size : (int64_t)-1;
+    };
+    a.fsIsDirectory = [](const char* p) -> bool {
+        struct stat s;
+        return stat(p, &s) == 0 && S_ISDIR(s.st_mode);
+    };
+    a.fsListDir = [](const char* path, void (*cb)(const char*, bool, void*), void* ctx) {
+        DIR* d = opendir(path);
+        if (!d) return;
+        struct dirent* ent;
+        while ((ent = readdir(d)) != nullptr) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            bool isDir = (ent->d_type == DT_DIR);
+            cb(ent->d_name, isDir, ctx);
+        }
+        closedir(d);
+    };
+
+    return a;
+}
+#endif  // !defined(ARDUINO)
+
+}  // namespace detail
 
 // ==========================================================================================
 // Internal
@@ -727,7 +842,11 @@ constexpr const char HintFileSuffix[]     = ".litecask_hint";
 constexpr const char TmpFileSuffix[]      = ".tmp";
 constexpr const char LogFileSuffix[]      = ".log";
 constexpr const char ToRemoveFileSuffix[] = ".litecask_to_remove";
-constexpr uint32_t   DiskWorkBufferSize   = 10'000'000;
+#if defined(ARDUINO)
+constexpr uint32_t   DiskWorkBufferSize   = 4096;
+#else
+constexpr uint32_t   DiskWorkBufferSize   = 10000000UL;
+#endif
 constexpr uint32_t   MinDataFileMaxBytes  = 1024;
 constexpr uint64_t   CpuCacheLine         = 2 * 64;  // Destructive interferences is 2 cache lines
 constexpr uint32_t   DeletedEntry         = 0xFFFFFFFF;
@@ -743,23 +862,27 @@ constexpr uint32_t MaxKeyIndexQty = 64;
 
 // Default write buffer byte size
 // In practice, its value does not matter much as long as it can amortize the calls to kernel in a reasonable factor
-constexpr uint32_t DefaultWriteBufferBytes = 100'000;
+constexpr uint32_t DefaultWriteBufferBytes = LITECASK_WRITE_BUFFER_BYTES;
 
 // Big allocation of virtual memory. Physical memory will be 'committed' by the OS depending on the real need.
 // Such automatically extended memory chunk provides a common base address and enables 32-bit pointer compression on 64-bit arch.
 // A 32-bit compressed pointer is simply the delta between the memory pointer and the common base pointer, shifted by 3 bits as
 // a 8 bytes alignement is enforced. As such, the total addressable memory range is 35 bits = 32 GB.
-constexpr uint64_t KeyStorageAllocBytes = (uint64_t)16384 * 1024 * 1024;  // Yes, huge allocation but mostly virtual memory
+constexpr uint64_t KeyStorageAllocBytes = LITECASK_KEY_STORAGE_BYTES;
 
 constexpr uint32_t ValueFlagQueueTypeMask = 0x3;   // 2 bits for queue types
 constexpr uint32_t ValueFlagActive        = 0x4;   // Bit set when the cache value is accessed. Used by deferred bumping LRU mechanism
+#if defined(ARDUINO)
+constexpr uint32_t ValueMutexQty          = 16;
+#else
 constexpr uint32_t ValueMutexQty          = 1024;  // "Bucketized" cache lock
+#endif
 
 // On-file hint entry: 16 bytes + index size + key size
 // Structure of an entry in a hint file
 struct HintFileEntry {
     uint32_t fileOffset;
-    uint32_t expTimeSec;
+    uint32_t createTimeSec;  // Unix timestamp (seconds) when the entry was written
     uint32_t valueSize;
     uint16_t keySize;
     uint8_t  keyIndexSize;  // In bytes
@@ -770,8 +893,8 @@ struct HintFileEntry {
 // On-file entry: 16 bytes + index size + key size + value size
 // Structure of an entry in a data file
 struct DataFileEntry {
-    uint32_t checksum;  // LITECASK_HASH_FUNC low 32 bits
-    uint32_t expTimeSec;
+    uint32_t checksum;      // LITECASK_HASH_FUNC low 32 bits
+    uint32_t createTimeSec; // Unix timestamp (seconds) when the entry was written
     uint32_t valueSize;
     uint16_t keySize;
     uint8_t  keyIndexSize;  // In bytes
@@ -788,8 +911,8 @@ struct MapEntry {
 
 // 2) Second part is the metadata pointed by the first part, of 22 bytes + key size
 struct KeyChunk {
-    uint32_t expTimeSec;
-    uint32_t valueSize;  // max key+value size is 4GB
+    uint32_t createTimeSec;  // Unix timestamp (seconds) when the entry was written
+    uint32_t valueSize;      // max key+value size is 4GB
     ValueLoc cacheLocation;
     uint32_t fileOffset;  // max data file size is 4 GB
     uint16_t fileId;
@@ -801,8 +924,8 @@ struct KeyChunk {
 
 // Value cache metadata
 struct ValueChunk {
-    uint64_t ownerId;  // Typically the 64 bit hash of the key
-    uint32_t expTimeSec;
+    uint64_t ownerId;        // Typically the 64 bit hash of the key
+    uint32_t createTimeSec;  // Unix timestamp (seconds) when the entry was written
     uint32_t size;
     uint16_t flags;
     uint16_t unused;
@@ -835,24 +958,24 @@ struct MergeFileInfo {
 
 // In-memory DataFile: information and statistics for a data file
 struct DataFile {
-    lcString              filename;
-    lcOsFileHandle        handle      = InvalidFileHandle;
-    std::atomic<uint32_t> bytes       = 0;
-    std::atomic<uint32_t> entries     = 0;
-    std::atomic<uint32_t> tombBytes   = 0;
-    std::atomic<uint32_t> tombEntries = 0;
-    std::atomic<uint32_t> deadBytes   = 0;
-    std::atomic<uint32_t> deadEntries = 0;
+    lcString                filename;
+    LcFsAdapter::FileHandle handle    = LcFsAdapter::InvalidHandle;
+    std::atomic<uint32_t> bytes       {0};
+    std::atomic<uint32_t> entries     {0};
+    std::atomic<uint32_t> tombBytes   {0};
+    std::atomic<uint32_t> tombEntries {0};
+    std::atomic<uint32_t> deadBytes   {0};
+    std::atomic<uint32_t> deadEntries {0};
 
     void dump(int index, bool isActive = false) const
     {
         if (index < 0) {
-            if (!osIsValidHandle(handle)) return;
+            if (handle == LcFsAdapter::InvalidHandle) return;
             printf("  %s%s:\n", filename.c_str(), isActive ? " (ACTIVE)" : "");
         } else {
             printf("  %3d) %s%s:\n", index, filename.c_str(), isActive ? " (ACTIVE)" : "");
         }
-        if (!osIsValidHandle(handle)) {
+        if (handle == LcFsAdapter::InvalidHandle) {
             printf("    Not in use\n");
         } else {
             printf("    Bytes       : %8u\n", bytes.load());
@@ -876,11 +999,22 @@ _wymum(uint64_t* A, uint64_t* B)
 {
 #if defined(_MSC_VER)
     *A = _umul128(*A, *B, B);
-#else
+#elif defined(__SIZEOF_INT128__)
     __uint128_t r = *A;
     r *= *B;
     *A = (uint64_t)r;
     *B = (uint64_t)(r >> 64);
+#else
+    // 32-bit-safe 64x64->128 multiply via 32-bit halves
+    // NOTE: hash output differs from 64-bit build; databases are not cross-architecture portable
+    uint64_t ha = *A >> 32, hb = *B >> 32;
+    uint64_t la = (uint32_t)*A,  lb = (uint32_t)*B;
+    uint64_t rh = ha * hb, rm0 = ha * lb, rm1 = hb * la, rl = la * lb;
+    uint64_t t = rl + (rm0 << 32), c = (t < rl);
+    uint64_t lo = t + (rm1 << 32);
+    c += (lo < t);
+    *A = lo;
+    *B = rh + (rm0 >> 32) + (rm1 >> 32) + c;
 #endif
 }
 
@@ -964,7 +1098,21 @@ wyhash(const void* key, size_t len)
 // Readers-writer lock
 // ==========================================================================================
 
-#ifdef LITECASK_STANDARD_SHARED_MUTEX
+#if defined(LITECASK_NO_THREADS)
+
+// On Arduino (single-threaded), locking is a no-op.
+class RWLock
+{
+   public:
+    RWLock()  = default;
+    ~RWLock() = default;
+    void lockRead()    {}
+    void unlockRead()  {}
+    void lockWrite()   {}
+    void unlockWrite() {}
+};
+
+#elif defined(LITECASK_STANDARD_SHARED_MUTEX)
 
 // The standard shared mutex is a risk-less implementation but its performance does not scale well with increasing thread quantity (on Linux
 // at least) probably due to its generic implementation not focussed enough on false sharing across cores and avoiding going to kernel.
@@ -998,7 +1146,7 @@ class RWLock
    public:
     RWLock() : excLockReq(false), stateArraySptr(std::make_shared<StateArray>()), stateArray(*stateArraySptr)
     {
-        static std::atomic<uint32_t> uniqueIdGenerator = 1;  // Global for all RWLock objects
+        static std::atomic<uint32_t> uniqueIdGenerator {1};  // Global for all RWLock objects
         uniqueLockId                                   = uniqueIdGenerator++;
         (void)reserved;  // For nitty compilers
     }
@@ -1015,7 +1163,7 @@ class RWLock
         bool     oldValue = false;
         while (!excLockReq.compare_exchange_weak(oldValue, true, std::memory_order_seq_cst)) {
             oldValue = false;
-            if (((++counter) & 0x0FFFFF) == 0) { std::this_thread::yield(); }  // Back to OS scheduler if too long spinning
+            if (((++counter) & 0x0FFFFF) == 0) { LITECASK_YIELD(); }  // Back to OS scheduler if too long spinning
         }
 
         // Wait for readers to stop using the shared lock
@@ -1057,7 +1205,7 @@ class RWLock
                 // Wait that the writer releases the lock
                 uint64_t counter = 0;
                 while (excLockReq.load(std::memory_order_seq_cst)) {
-                    if (((++counter) & 0x0FFFFF) == 0) { std::this_thread::yield(); }  // Back to OS scheduler if too long spinning
+                    if (((++counter) & 0x0FFFFF) == 0) { LITECASK_YIELD(); }  // Back to OS scheduler if too long spinning
                 }
                 // Notify again the reader's access. If no writer has the lock, it will prevent them to take it.
                 stateArray[threadIndex].state.store(Busy, std::memory_order_seq_cst);
@@ -1068,7 +1216,7 @@ class RWLock
             bool     oldValue = false;
             while (!excLockReq.compare_exchange_weak(oldValue, true, std::memory_order_seq_cst)) {
                 oldValue = false;
-                if (((++counter) & 0x0FFFFF) == 0) { std::this_thread::yield(); }  // Back to OS scheduler if too long spinning
+                if (((++counter) & 0x0FFFFF) == 0) { LITECASK_YIELD(); }  // Back to OS scheduler if too long spinning
             }
         }
     }
@@ -1235,6 +1383,7 @@ class TlsfAllocator
    public:
     TlsfAllocator(uint64_t maxAllocatableBytes)
     {
+printf("[tlsf] Constructing with maxAllocatableBytes: %llu\n", maxAllocatableBytes);
         if (maxAllocatableBytes) {
 #if defined(_MSC_VER)
             // On Windows, virtual allocation is better done in two phases: first reserve the total, then commit by chunks
@@ -1246,9 +1395,14 @@ class TlsfAllocator
             assert(_arenaBasePtr);
 #else
             _arenaMaxAllocatableBytes = maxAllocatableBytes;
+#if defined(ARDUINO)
+            //_arenaBasePtr = (uint8_t*)::malloc(_arenaMaxAllocatableBytes);
+            _arenaBasePtr = (uint8_t*)memalign(1 << TlsfAlignShift, _arenaMaxAllocatableBytes);
+#else
             _arenaBasePtr             = (uint8_t*)mmap(nullptr, _arenaMaxAllocatableBytes, PROT_READ | PROT_WRITE,
                                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             assert(_arenaBasePtr != MAP_FAILED);  // NOLINT
+#endif
 #endif
             assert((((uintptr_t)_arenaBasePtr) % (1 << TlsfAlignShift)) == 0);
         }
@@ -1258,11 +1412,15 @@ class TlsfAllocator
     {
         if (_arenaMaxAllocatableBytes) {
 #if defined(_MSC_VER)
-            [[maybe_unused]] bool status = VirtualFree(_arenaBasePtr, 0, MEM_RELEASE);
+            LITECASK_MAYBE_UNUSED bool status = VirtualFree(_arenaBasePtr, 0, MEM_RELEASE);
             assert(status);
 #else
-            [[maybe_unused]] int status = munmap(_arenaBasePtr, _arenaMaxAllocatableBytes);
+#if defined(ARDUINO)
+            free(_arenaBasePtr);
+#else
+            LITECASK_MAYBE_UNUSED int status = munmap(_arenaBasePtr, _arenaMaxAllocatableBytes);
             assert(status == 0);
+#endif
 #endif
         }
     }
@@ -1504,6 +1662,7 @@ class TlsfAllocator
 
     bool extendArena(uint64_t size)
     {
+printf("[tlsf] Extending arena by %llu bytes\n", size);
         // Note: first allocation is shifted by the field prevBlockIfFree
         uint64_t firstAllocOverhead = (_arenaAllocatedBytes == 0) ? TlsfBlockOverhead : 0;
 
@@ -1517,7 +1676,7 @@ class TlsfAllocator
 
 #if defined(_MSC_VER)
         // Windows: Memory shall be committed before use
-        [[maybe_unused]] void* committedPtr =
+        LITECASK_MAYBE_UNUSED void* committedPtr =
             VirtualAlloc(_arenaBasePtr + _arenaAllocatedBytes, granularNewAllocatedSize - _arenaAllocatedBytes, MEM_COMMIT, PAGE_READWRITE);
         assert(committedPtr);
 #endif
@@ -1567,7 +1726,7 @@ class TlsfAllocator
     uint8_t* _arenaBasePtr             = nullptr;
     uint64_t _arenaAllocatedBytes      = 0;
     uint64_t _arenaMaxAllocatableBytes = 0;
-    uint64_t _allocGranularity         = 65536;  // Only really required on Windows, but generalized
+    uint64_t _allocGranularity         = LITECASK_ALLOC_GRANULARITY;  // Only really required on Windows, but generalized
 };
 
 // ==========================================================================================
@@ -1624,7 +1783,7 @@ class ValueCache
 
     uint64_t getMaxAllocatableBytes() const { return _tlsfAlloc.getMaxAllocatableBytes(); }
 
-    ValueLoc insertValue(const void* data, uint32_t size, uint64_t ownerId, uint32_t expTimeSec)
+    ValueLoc insertValue(const void* data, uint32_t size, uint64_t ownerId, uint32_t createTimeSec)
     {
         ++_stats.insertCallQty;
         ValueLoc loc        = NotStored;
@@ -1689,8 +1848,8 @@ class ValueCache
 
         // Install meta data before the data
         ValueChunk* c = (ValueChunk*)ptr;
-        c->ownerId    = ownerId;
-        c->expTimeSec = expTimeSec;
+        c->ownerId        = ownerId;
+        c->createTimeSec  = createTimeSec;
         c->size       = size;
         c->flags      = 0;
         memcpy(((uint8_t*)c) + sizeof(ValueChunk), data, size);
@@ -2142,7 +2301,8 @@ class IndexMap
 
     double getLoadFactor() const
     {
-        return (double)(_table0.size + _table1.size) / (double)std::max(std::max(_table0.maxSize, _table1.maxSize), 1U);
+        uint32_t maxSz = std::max(_table0.maxSize, _table1.maxSize);
+        return (double)(_table0.size + _table1.size) / (double)(maxSz > 0 ? maxSz : 1U);
     }
 
     uint64_t getEstimatedUsedMemoryBytes() const
@@ -2203,17 +2363,21 @@ class IndexMap
     };
 
     // Constants
+#if defined(ARDUINO)
+    static constexpr int OptCounterQty   = 64;
+#else
     static constexpr int OptCounterQty   = 8192;
+#endif
     static constexpr int OptCounterMask  = OptCounterQty - 1;
     static constexpr int CurrentTableNbr = (1 << 0);
 
     // Fields
     Table               _table0;
     Table               _table1;
-    std::atomic<Table*> _currentTable       = &_table1;
+    std::atomic<Table*> _currentTable       {&_table1};
     uint64_t            _maxLoadFactor128th = (uint64_t)(0.90 * 128);  // 90% load factor with 8-associativity is ok
     TlsfAllocator       _tlsfAlloc;
-    std::array<std::atomic<uint32_t>, OptCounterQty> _optimisticsCounters = {0};
+    std::array<std::atomic<uint32_t>, OptCounterQty> _optimisticsCounters {};
 };
 
 // ==========================================================================================
@@ -2280,7 +2444,7 @@ class KeyDirMap
             if (currentTable->nodes[idx + cellId].hash == keyHash) {                                                    \
                 KeyChunk* keyChunk = getKey(currentTable->nodes[idx + cellId].loc);                                     \
                 if (keyChunk->keySize == keySize && !memcmp(((uint8_t*)keyChunk) + sizeof(KeyChunk), key, keySize)) {   \
-                    if (keyChunk->expTimeSec > 0 && keyChunk->expTimeSec <= _nowTimeSec) { break; }                     \
+                    if (keyChunk->createTimeSec > 0 && _maxAgeSec > 0 && (_nowTimeSec - keyChunk->createTimeSec) >= _maxAgeSec) { break; } \
                     parameterActionCode;                                                                                \
                 }                                                                                                       \
             }                                                                                                           \
@@ -2369,7 +2533,7 @@ class KeyDirMap
 
                 // Ensure non corrupted sizes
                 if ((lockCounterBefore & 0x1) == 0 && (_optimisticsCounters[keyHash & OptCounterMask]) == lockCounterBefore) {
-                    if (valueSize == DeletedEntry || (keyChunk->expTimeSec > 0 && keyChunk->expTimeSec <= _nowTimeSec)) {
+                    if (valueSize == DeletedEntry || (keyChunk->createTimeSec > 0 && _maxAgeSec > 0 && (_nowTimeSec - keyChunk->createTimeSec) >= _maxAgeSec)) {
                         wasNotTheRightHash = true;  // The entry with matching hash is invalid. We continue looking for another entry.
                         continue;
                     }
@@ -2390,7 +2554,7 @@ class KeyDirMap
     bool cleanIndex(uint32_t keyHash, const void* keyPart, uint16_t keyPartSize)
     {
         LITECASK_FIND_HASH_AND_DO_ACTION({
-            if (keyChunk->valueSize != DeletedEntry && (keyChunk->expTimeSec == 0 || keyChunk->expTimeSec > _nowTimeSec)) {
+            if (keyChunk->valueSize != DeletedEntry && !(_maxAgeSec > 0 && keyChunk->createTimeSec > 0 && (_nowTimeSec - keyChunk->createTimeSec) >= _maxAgeSec)) {
                 continue;  // The entry is valid, so no cleaning needed. We continue looking for an entry to clean.
             }
 
@@ -2458,7 +2622,7 @@ class KeyDirMap
         oldCacheLoc  = keyChunk->cacheLocation;
 
         // Invalidate the meta data chunk
-        keyChunk->expTimeSec    = 0;
+        keyChunk->createTimeSec = 0;
         keyChunk->valueSize     = DeletedEntry;
         keyChunk->cacheLocation = NotStored;
 
@@ -2528,7 +2692,7 @@ class KeyDirMap
     void resize(uint32_t newMaxSize)
     {
         // Emergency case: if the next resize arrives and the previous is not finished, just force-finish it
-        constexpr uint32_t EmergencyBatchSize = 1'000'000;
+        constexpr uint32_t EmergencyBatchSize = 1000000UL;
         if (isResizingOngoing()) {
             while (isResizingOngoing()) { backgroundResizeWork(EmergencyBatchSize, true); }
         }
@@ -2604,10 +2768,11 @@ class KeyDirMap
 
         // Analyze a batch of data
         for (uint32_t idx = _ttlNextIdx; idx < lastIdx; ++idx, --batchSize) {
-            // Skip entries which are empty, without TTL, or not expired TTL
+            // Skip entries which are empty, not age-expired, or already deleted
             if (table->nodes[idx].hash < FirstValid) { continue; }
             KeyChunk* keyChunk = getKey(table->nodes[idx].loc);
-            if (keyChunk->valueSize == DeletedEntry || keyChunk->expTimeSec == 0 || keyChunk->expTimeSec > _nowTimeSec) { continue; }
+            if (keyChunk->valueSize == DeletedEntry || _maxAgeSec == 0 || keyChunk->createTimeSec == 0 ||
+                (_nowTimeSec - keyChunk->createTimeSec) < _maxAgeSec) { continue; }
 
             // Return the entry to remove, after checking again (under lock) that the TTL is indeed expired
             // The data race condition is harmless, just a little waste of CPU if this probing is defeated later
@@ -2618,6 +2783,38 @@ class KeyDirMap
         _ttlNextIdx = (lastIdx >= table->maxSize) ? 0 : lastIdx;
         batchSize   = 0;
         return NotStored;
+    }
+
+    // Scan all live entries and populate `result` with the (createTimeSec, keyDirIndex) pairs for
+    // the `maxCount` oldest entries (smallest createTimeSec). Uses a fixed-size max-heap so memory
+    // use is O(maxCount) rather than O(keydir size) — safe on constrained devices.
+    void collectOldestKeyDirIndices(uint32_t maxCount, lcVector<std::pair<uint32_t, uint32_t>>& result)
+    {
+        result.clear();
+        if (maxCount == 0) return;
+
+        Table* table = ((_signalBitmap.load() & CurrentTableNbr) == 0) ? &_table0 : &_table1;
+
+        for (uint32_t idx = 0; idx < table->maxSize; ++idx) {
+            if (table->nodes[idx].hash < FirstValid) continue;
+            KeyChunk* keyChunk = getKey(table->nodes[idx].loc);
+            if (keyChunk->valueSize == DeletedEntry || keyChunk->createTimeSec == 0) continue;
+
+            if (result.size() < (size_t)maxCount) {
+                result.push_back({keyChunk->createTimeSec, idx});
+                if (result.size() == (size_t)maxCount) {
+                    // Build max-heap: root is the youngest among the current candidates
+                    std::make_heap(result.begin(), result.end());
+                }
+            } else if (keyChunk->createTimeSec < result[0].first) {
+                // This entry is older than the current youngest candidate; swap it in
+                std::pop_heap(result.begin(), result.end());
+                result.back() = {keyChunk->createTimeSec, idx};
+                std::push_heap(result.begin(), result.end());
+            }
+        }
+        // Sort oldest-first for deterministic pruning order
+        std::sort(result.begin(), result.end());
     }
 
     bool isResizingOngoing() const { return (_signalBitmap.load() & UnderResizing); }
@@ -2632,7 +2829,8 @@ class KeyDirMap
 
     double getLoadFactor() const
     {
-        return (double)(_table0.size + _table1.size) / (double)std::max(std::max(_table0.maxSize, _table1.maxSize), 1U);
+        uint32_t maxSz = std::max(_table0.maxSize, _table1.maxSize);
+        return (double)(_table0.size + _table1.size) / (double)(maxSz > 0 ? maxSz : 1U);
     }
 
     uint64_t getEstimatedUsedMemoryBytes() const
@@ -2654,6 +2852,8 @@ class KeyDirMap
     }
 
     void setNow(uint32_t nowTimeSec) { _nowTimeSec = nowTimeSec; }
+
+    void setMaxAgeSec(uint32_t maxAgeSec) { _maxAgeSec = maxAgeSec; }
 
    private:
     KeyChunk* getKey(KeyLoc loc) const { return (KeyChunk*)_tlsfAlloc.uncompress(loc); }
@@ -2718,7 +2918,11 @@ class KeyDirMap
     };
 
     // Constants
+#if defined(ARDUINO)
+    static constexpr int OptCounterQty   = 64;
+#else
     static constexpr int OptCounterQty   = 8192;
+#endif
     static constexpr int OptCounterMask  = OptCounterQty - 1;
     static constexpr int CurrentTableNbr = (1 << 0);
     static constexpr int UnderResizing   = (1 << 1);
@@ -2727,12 +2931,13 @@ class KeyDirMap
     alignas(CpuCacheLine) Table _table0;
     Table                 _table1;
     uint64_t              _maxLoadFactor128th = (uint64_t)(0.90 * 128);  // 90% load factor with 8-associativity is ok
-    std::atomic<uint64_t> _signalBitmap       = 0;                       // Table 0 and not resizing
+    std::atomic<uint64_t> _signalBitmap       {0};                       // Table 0 and not resizing
     uint32_t              _resizeNextIdx      = 0;
     uint32_t              _ttlNextIdx         = 0;
     uint32_t              _nowTimeSec         = 0;
+    uint32_t              _maxAgeSec          = 0;  // 0 = age-based expiry disabled
 
-    alignas(CpuCacheLine) std::array<std::atomic<uint32_t>, OptCounterQty> _optimisticsCounters = {0};
+    alignas(CpuCacheLine) std::array<std::atomic<uint32_t>, OptCounterQty> _optimisticsCounters {};
     std::function<void(uint32_t, bool, bool)> _notifyResizing;
 
     TlsfAllocator _tlsfAlloc;
@@ -2751,13 +2956,25 @@ class KeyDirMap
 class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is not optimal due to the alignas directives
 {
    public:
-    Datastore(size_t cacheBytes = 256 * 1024 * 1024)
+#if defined(ARDUINO)
+    explicit Datastore(const LcFsAdapter& fsAdapter, size_t cacheBytes = LITECASK_DEFAULT_CACHE_BYTES)
+        : _fs(fsAdapter)
     {
+#else
+    explicit Datastore(size_t cacheBytes = LITECASK_DEFAULT_CACHE_BYTES,
+                       const LcFsAdapter& fsAdapter = detail::makePosixAdapter())
+        : _fs(fsAdapter)
+    {
+#endif
         _upkeepLastActiveFlushedTimeMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         setLogHandler({});  // Install the default handler
 
+#if defined(ARDUINO)
+        constexpr uint32_t initialMapSize = 256;
+#else
         constexpr uint32_t initialMapSize = 16 * 1024;
+#endif
         _writeBuffer.resize(detail::DefaultWriteBufferBytes);
         _keyDir = new detail::KeyDirMap(detail::KeyStorageAllocBytes, initialMapSize, [&](uint32_t newSize, bool isStart, bool wasForced) {
             notifyKeyDirResizing(newSize, isStart, wasForced);
@@ -2798,7 +3015,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         for (uint32_t fileId = 0; fileId < _dataFiles.size(); ++fileId) {
             DataFile* dfd = _dataFiles[fileId];
-            if (!osIsValidHandle(dfd->handle)) continue;
+            if (dfd->handle == LcFsAdapter::InvalidHandle) continue;
 
             stats.fileQty += 1;
             stats.entries += dfd->entries;
@@ -2985,7 +3202,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     // Open and close
     // ==========================================================================================
 
-    Status open(fs::path dbDirectoryPath, bool doCreateIfNotExist = true)
+    Status open(const lcString& dbDirectoryPath, bool doCreateIfNotExist = true)
     {
         using namespace litecask::detail;
         if (_isInitialized) {
@@ -2994,18 +3211,17 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             return Status::StoreAlreadyOpen;
         }
 
-        // Input directory massaging
-        std::error_code ec;
-        dbDirectoryPath /= "";
-        if (!fs::exists(dbDirectoryPath) && doCreateIfNotExist) { fs::create_directories(dbDirectoryPath, ec); }
-        if (!fs::exists(dbDirectoryPath) || !fs::is_directory(dbDirectoryPath, ec)) {
+        // Input directory massaging — ensure path ends with separator
+        lcString dirPath = lcPathAddSep(dbDirectoryPath);
+        if (!_fs.fsExists(dirPath.c_str()) && doCreateIfNotExist) { _fs.fsMkdirs(dirPath.c_str()); }
+        if (!_fs.fsExists(dirPath.c_str()) || !_fs.fsIsDirectory(dirPath.c_str())) {
             ++_stats.openCallFailedQty;
             log(LogLevel::Error, "'open' failed: %s", toString(Status::CannotOpenStore));
             return Status::CannotOpenStore;
         }
 
         // Lock the database via a lock file
-        Status s = lockDatabase(dbDirectoryPath);
+        Status s = lockDatabase(dirPath, _fs);
         if (s != Status::Ok) {
             ++_stats.openCallFailedQty;
             log(LogLevel::Error, "'open' failed: unable to lock the datastore, %s.", toString(s));
@@ -3013,7 +3229,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         }
 
         lcVector<lcString> baseDataFilenames;
-        s = sanitizeAndCollectDataFiles(dbDirectoryPath, _maxDataFileIndex, baseDataFilenames);
+        s = sanitizeAndCollectDataFiles(dirPath, _maxDataFileIndex, baseDataFilenames);
         if (s != Status::Ok) {
             ++_stats.openCallFailedQty;
             log(LogLevel::Error, "'open' failed: unable to clean the datastore, %s.", toString(s));
@@ -3023,12 +3239,12 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         if (!doCreateIfNotExist && baseDataFilenames.empty()) {
             ++_stats.openCallFailedQty;
             log(LogLevel::Error, "'open' failed because there is no datastore at the provided path.");
-            unlockDatabase(dbDirectoryPath);
+            unlockDatabase(dirPath, _fs);
             return Status::CannotOpenStore;
         }
 
         // Reset all fields
-        _directory = dbDirectoryPath;
+        _directory = dirPath;
         _keyDir->reset();
         _valueCache->reset();
         for (detail::DataFile* dfd : _dataFiles) delete dfd;
@@ -3047,7 +3263,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         updateNow();
 
         lcVector<LoadedKeyChunk> keyDirEntries;
-        keyDirEntries.reserve(16384);
+        keyDirEntries.reserve(LITECASK_KEY_DIR_ENTRIES);
         ArenaAllocator loadArena;
 
         // Loop on data files to load
@@ -3069,8 +3285,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             // Create the data file descriptor
             DataFile* newFd = _dataFiles[fileId];
             newFd->filename = baseDataFilename + DataFileSuffix;
-            newFd->handle   = osOsOpen(newFd->filename, OsOpenMode::READ);
-            assert(osIsValidHandle(newFd->handle));
+            newFd->handle   = _fs.fileOpen(newFd->filename.c_str(), false);
+            assert(newFd->handle != LcFsAdapter::InvalidHandle);
             KeyChunk    entryToErase;
             OldKeyChunk oldEntry;
 
@@ -3099,7 +3315,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                     newFd->entries += 1;
                 }
 
-                else if (entry.metadata.expTimeSec == 0 || entry.metadata.expTimeSec > _nowTimeSec) {
+                else if (entry.metadata.createTimeSec == 0 || _config.maxAgeSec == 0 ||
+                         (_nowTimeSec - entry.metadata.createTimeSec) < _config.maxAgeSec) {
                     // Value case
                     if (_keyDir->insertEntry(entry.keyHash, entry.key, entry.keyIndexes, entry.metadata, oldEntry) == Status::Ok &&
                         oldEntry.isValid) {
@@ -3124,8 +3341,10 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         // Finalize
         createNewActiveDataFileUnlocked();
+#ifndef LITECASK_NO_THREADS
         _mergeThread   = std::thread(&Datastore::mergeThreadEntry, this);
         _upkeepThread  = std::thread(&Datastore::upkeepThreadEntry, this);
+#endif
         _isInitialized = true;
         ++_stats.openCallQty;
         log(LogLevel::Info, "Datastore successfully opened");
@@ -3144,6 +3363,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         log(LogLevel::Info, "Closing datastore");
 
         // Stop the maintenance threads
+#ifndef LITECASK_NO_THREADS
         {
             std::unique_lock<std::mutex> lk(_mergeMutex);
             _mergeExit.store(true);
@@ -3158,6 +3378,12 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         _upkeepThread.join();
         _mergeExit.store(false);
         _upkeepExit.store(false);
+#else
+        _mergeExit.store(true);
+        _upkeepExit.store(true);
+        _mergeExit.store(false);
+        _upkeepExit.store(false);
+#endif
 
         // Lock the database and make it uninitialized
         _mxActiveFile.lock();
@@ -3170,9 +3396,9 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         flushWriteBufferUnlocked();
         _mxWriteBuffer.unlockWrite();
         for (auto* dfd : _dataFiles) {
-            if (osIsValidHandle(dfd->handle)) {
-                osOsClose(dfd->handle);
-                dfd->handle = InvalidFileHandle;
+            if (dfd->handle != LcFsAdapter::InvalidHandle) {
+                _fs.fileClose(dfd->handle);
+                dfd->handle = LcFsAdapter::InvalidHandle;
             }
             delete dfd;
         }
@@ -3184,7 +3410,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         _activeDataFileId        = 0;
         _activeFlushedDataOffset = 0;
 
-        unlockDatabase(_directory);
+        unlockDatabase(_directory, _fs);
 
         // Reset the state
         _directory.clear();
@@ -3247,8 +3473,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         }
 
         _mxDataFiles.lockRead();
-        lcOsFileHandle fh = _dataFiles[_activeDataFileId]->handle;
-        assert(osIsValidHandle(fh));
+        LcFsAdapter::FileHandle fh = _dataFiles[_activeDataFileId]->handle;
+        assert(fh != LcFsAdapter::InvalidHandle);
 
         // Write entry in the memory write buffer
         _mxWriteBuffer.lockWrite();
@@ -3258,8 +3484,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             flushWriteBufferUnlocked();
         }
 
-        uint32_t      expTimeSec = (ttlSec == 0) ? 0 : ttlSec + _nowTimeSec;
-        DataFileEntry dfe{checksum, expTimeSec, (uint32_t)valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
+        uint32_t      createTimeSec = _nowTimeSec;  // Always store creation time; TTL is now a runtime policy via config.maxAgeSec
+        DataFileEntry dfe{checksum, createTimeSec, (uint32_t)valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
         uint32_t      entryActiveDataOffset = _activeDataOffset;
         uint16_t      entryActiveDataFileId = _activeDataFileId;
         assert(_activeDataOffset >= _activeFlushedDataOffset);
@@ -3283,13 +3509,13 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         else {
             // Too big entry: the write buffer has already been synced-flushed, so the entry is directly written in the file
             assert(_activeDataOffset == _activeFlushedDataOffset);
-            if (!osOsWrite(fh, &dfe, sizeof(DataFileEntry)) || !osOsWrite(fh, key, keySize)) {
+            if (!_fs.fileWrite(fh, &dfe, sizeof(DataFileEntry)) || !_fs.fileWrite(fh, key, (uint32_t)keySize)) {
                 fatalHandler("Put: Unable to write the header and key (size=%" PRId64 ") in the datafile", keySize);
             }
-            if (keyIndexSize > 0 && !osOsWrite(fh, (uint8_t*)keyIndexes.data(), keyIndexSize)) {
+            if (keyIndexSize > 0 && !_fs.fileWrite(fh, (uint8_t*)keyIndexes.data(), (uint32_t)keyIndexSize)) {
                 fatalHandler("Put: Unable to write the key indexes (size=%" PRId64 ") in the datafile", keyIndexSize);
             }
-            if (valueSize > 0 && !osOsWrite(fh, value, valueSize)) {
+            if (valueSize > 0 && !_fs.fileWrite(fh, value, (uint32_t)valueSize)) {
                 fatalHandler("Put: Unable to write the value (size=%" PRId64 ") in the datafile", valueSize);
             }
 
@@ -3309,13 +3535,13 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         // Push in cache
         ValueLoc cacheLoc = NotStored;
-        if (_valueCache->isEnabled()) { cacheLoc = _valueCache->insertValue(value, (uint32_t)valueSize, keyHash, expTimeSec); }
+        if (_valueCache->isEnabled()) { cacheLoc = _valueCache->insertValue(value, (uint32_t)valueSize, keyHash, createTimeSec); }
 
         // Update the KeyDir
         OldKeyChunk oldEntry;
         _mxKeyDir.lock();
         Status storageStatus = _keyDir->insertEntry((uint32_t)keyHash, key, keyIndexes.data(),
-                                                    {expTimeSec, (uint32_t)valueSize, cacheLoc, entryActiveDataOffset,
+                                                    {createTimeSec, (uint32_t)valueSize, cacheLoc, entryActiveDataOffset,
                                                      entryActiveDataFileId, (uint16_t)keySize, (uint8_t)keyIndexSize, (uint8_t)checksum},
                                                     oldEntry);
         _mxKeyDir.unlock();
@@ -3326,9 +3552,9 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                 // In this case, the run-time behavior of the database is compromised.
                 // The data files are however still correct and consistent, only the in-memory information is incomplete.
                 log(LogLevel::Error,
-                    "Unable to store the new key due to out of memory, the run-time integrity of the datastore is compromised (data files "
-                    "are ok). You should stop and relaunch the application to recover it. If not enough, using tools to perform a full "
-                    "merge on the data to make it more compact could help.");
+                    "Unable to store the new key due to out of storage space, the run-time integrity of the datastore is compromised "
+                    "(data files are ok). You should stop and relaunch the application to recover it. If not enough, using tools to "
+                    "perform a full merge on the data to make it more compact could help.");
             }
             return storageStatus;
         }
@@ -3435,8 +3661,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         }
 
         _mxDataFiles.lockRead();
-        lcOsFileHandle fh = _dataFiles[_activeDataFileId]->handle;
-        assert(osIsValidHandle(fh));
+        LcFsAdapter::FileHandle fh = _dataFiles[_activeDataFileId]->handle;
+        assert(fh != LcFsAdapter::InvalidHandle);
 
         // Write entry in the memory write buffer
         _mxWriteBuffer.lockWrite();
@@ -3465,7 +3691,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         else {
             // Too big entry: the write buffer has already been synced-flushed, and we directly write in the file
-            if (!osOsWrite(fh, &dfe, sizeof(DataFileEntry)) || !osOsWrite(fh, key, keySize)) {
+            if (!_fs.fileWrite(fh, &dfe, sizeof(DataFileEntry)) || !_fs.fileWrite(fh, key, (uint32_t)keySize)) {
                 fatalHandler("Remove: Unable to write the header and key (size=%" PRId64 ") in the datafile", keySize);
             }
 
@@ -3588,11 +3814,11 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         // Load the value
         value.resize(sizeof(DataFileEntry) + keySize + entry.keyIndexSize + entry.valueSize);
 
-        DataFile*      dfd = _dataFiles[entry.fileId];
-        lcOsFileHandle fh  = dfd->handle;
-        assert(osIsValidHandle(fh));
+        DataFile*               dfd = _dataFiles[entry.fileId];
+        LcFsAdapter::FileHandle fh  = dfd->handle;
+        assert(fh != LcFsAdapter::InvalidHandle);
         bool isReadOk =
-            osOsRead(fh, value.data(), sizeof(DataFileEntry) + keySize + entry.keyIndexSize + entry.valueSize, entry.fileOffset);
+            _fs.fileRead(fh, entry.fileOffset, value.data(), (uint32_t)(sizeof(DataFileEntry) + keySize + entry.keyIndexSize + entry.valueSize));
         _mxDataFiles.unlockRead();
 
         size_t valueStartOffset = (uint32_t)sizeof(DataFileEntry) + keySize + entry.keyIndexSize;
@@ -3610,7 +3836,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         if (_valueCache->isEnabled()) {
             // Store the value in the cache
-            ValueLoc cacheLoc = _valueCache->insertValue(value.data(), entry.valueSize, keyHash, entry.expTimeSec);
+            ValueLoc cacheLoc = _valueCache->insertValue(value.data(), entry.valueSize, keyHash, entry.createTimeSec);
 
             // The change counter avoids the ABA problem between the entry insertion above and the cache update here
             // If valueSize or changeCounter do not match, the cache entry is wasted but it will be later evicted anyway
@@ -3686,6 +3912,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
     bool requestMerge()
     {
+#ifndef LITECASK_NO_THREADS
         std::unique_lock<std::mutex> lk(_mergeMutex);
         if (_isInitialized && _mergeWork.load() == false) {
             _mergeWork.store(true);
@@ -3693,43 +3920,52 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             return true;
         }
         return false;
+#else
+        if (_isInitialized) { _mergeWork.store(true); return true; }
+        return false;
+#endif
     }
 
     bool isMergeOnGoing() const { return _mergeWork.load(); }
 
+#ifdef LITECASK_NO_THREADS
+    // Call this from Arduino loop() to perform background maintenance cooperatively.
+    void processBackground()
+    {
+        if (!_isInitialized) return;
+        unsigned long currentMillis = millis();
+        uint64_t currentTimeMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if ((currentTimeMs - _upkeepLastTimeMs) >= _config.upkeepCyclePeriodMs) {
+            doOneUpkeepCycle();
+            _upkeepLastTimeMs = currentTimeMs;
+        }
+        if ((currentTimeMs - _mergeLastTimeMs) >= _config.mergeCyclePeriodMs) {
+            doOneMergeCycle();
+            _mergeLastTimeMs = currentTimeMs;
+        }
+    }
+#endif  // LITECASK_NO_THREADS
+
     // Use carefully...
-    static void erasePermanentlyAllContent_UseWithCaution(fs::path dbDirectoryPath)
+    static void erasePermanentlyAllContent_UseWithCaution(const lcString& dbDirectoryPath, const LcFsAdapter& fs)
     {
         using namespace litecask::detail;
-        dbDirectoryPath /= "";
-        lcVector<DirEntry> entries;
-        if (!osGetDirContent(dbDirectoryPath, entries)) return;
+        lcString dirPath = lcPathAddSep(dbDirectoryPath);
 
-        for (const auto& e : entries) {
-            if (e.isDir || e.name.empty()) continue;
-            fs::path filename(e.name);
+        struct EraseCtx { const LcFsAdapter* fs; const lcString* dirPath; };
+        EraseCtx ctx{&fs, &dirPath};
 
-            if (filename.extension() == DataFileSuffix) {
-                osRemoveFile(dbDirectoryPath / e.name);
-                continue;
+        fs.fsListDir(dirPath.c_str(), [](const char* name, bool isDir, void* vctx) {
+            if (isDir || !name || !name[0]) return;
+            EraseCtx* c = (EraseCtx*)vctx;
+            lcString entryFilename = lcPathJoin(*c->dirPath, name);
+            lcString ext = lcPathExtension(entryFilename);
+            if (ext == DataFileSuffix || ext == HintFileSuffix || ext == TmpFileSuffix ||
+                ext == ToRemoveFileSuffix || ext == LogFileSuffix) {
+                c->fs->fsRemove(entryFilename.c_str());
             }
-            if (filename.extension() == HintFileSuffix) {
-                osRemoveFile(dbDirectoryPath / e.name);
-                continue;
-            }
-            if (filename.extension() == TmpFileSuffix) {
-                osRemoveFile(dbDirectoryPath / e.name);
-                continue;
-            }
-            if (filename.extension() == ToRemoveFileSuffix) {
-                osRemoveFile(dbDirectoryPath / e.name);
-                continue;
-            }
-            if (filename.extension() == LogFileSuffix) {
-                osRemoveFile(dbDirectoryPath / e.name);
-                continue;
-            }
-        }
+        }, &ctx);
     }
 
 #ifndef LITECASK_BUILD_FOR_TEST  // Allows looking inside the datastore internal, for testing purposes
@@ -3747,7 +3983,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         // Set the name of the previous active data file (used as an in-order basename for merged data files)
         char tmpFilename[256];
-        snprintf(tmpFilename, 256, "%s%" PRId64 "", _directory.string().c_str(), _maxDataFileIndex);
+        snprintf(tmpFilename, 256, "%s%" PRId64 "", _directory.c_str(), _maxDataFileIndex);
         lcString lastActiveBaseDataFilename = tmpFilename;
 
         // The data file structure is modified
@@ -3758,12 +3994,12 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             // Close previous active file, which was writable
             flushWriteBufferUnlocked();
             DataFile* dfd = _dataFiles[_activeDataFileId];
-            assert(osIsValidHandle(dfd->handle));
-            osOsClose(dfd->handle);
+            assert(dfd->handle != LcFsAdapter::InvalidHandle);
+            _fs.fileClose(dfd->handle);
 
             // Reopen it in read-only mode
-            dfd->handle = osOsOpen(dfd->filename, OsOpenMode::READ);
-            assert(osIsValidHandle(dfd->handle));
+            dfd->handle = _fs.fileOpen(dfd->filename.c_str(), false);
+            assert(dfd->handle != LcFsAdapter::InvalidHandle);
         }
 
         // Open a new data file in append + read mode
@@ -3773,10 +4009,10 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         _mxWriteBuffer.unlockWrite();
 
         DataFile* newFd = _dataFiles[_activeDataFileId];
-        snprintf(tmpFilename, 256, "%s%" PRId64 "%s", _directory.string().c_str(), ++_maxDataFileIndex, DataFileSuffix);
+        snprintf(tmpFilename, 256, "%s%" PRId64 "%s", _directory.c_str(), ++_maxDataFileIndex, DataFileSuffix);
         newFd->filename = tmpFilename;
-        newFd->handle   = osOsOpen(newFd->filename, OsOpenMode::APPEND);
-        assert(osIsValidHandle(newFd->handle));
+        newFd->handle   = _fs.fileOpen(newFd->filename.c_str(), true);
+        assert(newFd->handle != LcFsAdapter::InvalidHandle);
 
         _mxDataFiles.unlockWrite();
 
@@ -3792,7 +4028,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         _mxDataFiles.lockRead();
         for (const DataFile* dfd : _dataFiles) {
-            if (!osIsValidHandle(dfd->handle)) continue;  // Descriptor not in use
+            if (dfd->handle == LcFsAdapter::InvalidHandle) continue;  // Descriptor not in use
 
             if ((uint64_t)dfd->deadBytes * 100L > (uint64_t)dfd->bytes * (uint64_t)fragmentationPercentage) {
                 _mxDataFiles.unlockRead();
@@ -3805,6 +4041,13 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                 log(LogLevel::Debug, "Merge needed due to some data file having more than %d dead bytes", deadByteThreshold);
                 return true;
             }
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+            if (dfd->tombBytes > deadByteThreshold) {
+                _mxDataFiles.unlockRead();
+                log(LogLevel::Debug, "Merge needed due to tombstone bytes exceeding threshold");
+                return true;
+            }
+#endif
         }
         _mxDataFiles.unlockRead();
         return false;
@@ -3822,12 +4065,15 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         _mxDataFiles.lockRead();
         for (uint32_t fileId = 0; fileId < _dataFiles.size(); ++fileId) {
             const DataFile* dfd = _dataFiles[fileId];
-            if (!osIsValidHandle(dfd->handle)) continue;  // Descriptor not in use
+            if (dfd->handle == LcFsAdapter::InvalidHandle) continue;  // Descriptor not in use
             bool doIncludeFileInMerge = false;
 
             if ((uint64_t)dfd->deadBytes * 100L > (uint64_t)dfd->bytes * (uint64_t)fragmentationPercentage) doIncludeFileInMerge = true;
             if (dfd->deadBytes > deadByteThreshold) doIncludeFileInMerge = true;
             if (dfd->bytes < smallFileSizeTheshold) doIncludeFileInMerge = true;
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+            if (dfd->tombBytes > deadByteThreshold) doIncludeFileInMerge = true;
+#endif
 
             if (doIncludeFileInMerge) { mergeInfos.push_back({(uint16_t)fileId, {}}); }
             log(LogLevel::Debug, "selectDataFilesToMerge: %s %s", dfd->filename.c_str(),
@@ -3840,36 +4086,39 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     // 'Merging' is a data file "cleaning" process which:
     //  - remove obsolete entries whose value has been overridden or deleted in newer data files
     //  - compact the entries together in the new data files up to the allowed maximum size
-    bool createMergedDataFiles(lcVector<detail::MergeFileInfo>& mergeInfos, const lcString& mergeBasename, const uint32_t dataFileMaxBytes)
+    bool createMergedDataFiles(lcVector<detail::MergeFileInfo>& mergeInfos, const lcString& mergeBasename, const uint32_t dataFileMaxBytes
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+                               , bool isFullMerge = false
+#endif
+                               )
     {
         using namespace litecask::detail;
-        DataFileEntry     header;
-        lcVector<uint8_t> buf(1024);
-        uint16_t          mergeFileCount    = 0;
-        uint32_t          readFileOffset    = 0;
-        uint32_t          writeFileOffset   = 0;
-        uint32_t          fileIncrement     = 0;
-        uint16_t          currentDataFileId = 0xFFFF;
-        DataFile*         currentDataFile   = nullptr;
-        FILE*             fhw               = nullptr;
-        FILE*             fhhw              = nullptr;
+        DataFileEntry           header;
+        lcVector<uint8_t>       buf(1024);
+        uint16_t                mergeFileCount    = 0;
+        uint32_t                readFileOffset    = 0;
+        uint32_t                writeFileOffset   = 0;
+        uint32_t                fileIncrement     = 0;
+        uint16_t                currentDataFileId = 0xFFFF;
+        DataFile*               currentDataFile   = nullptr;
+        LcFsAdapter::FileHandle fhw               = LcFsAdapter::InvalidHandle;
+        LcFsAdapter::FileHandle fhhw              = LcFsAdapter::InvalidHandle;
 
         // Loop on files to merge, the order does not matter
         for (MergeFileInfo& mergeInfo : mergeInfos) {
             // Get the data file descriptor
             _mxDataFiles.lockRead();
             const DataFile* dfd = _dataFiles[mergeInfo.fileId];
-            assert(osIsValidHandle(dfd->handle) && "This data file should have been in use");
+            assert(dfd->handle != LcFsAdapter::InvalidHandle && "This data file should have been in use");
             _mxDataFiles.unlockRead();
 
-            // We use fopen/fread/fwrite here because of standard usage and the provided buffering
             // By design, we never merge the active file
-            FILE* fhr = osFopen(dfd->filename, "rb");
-            assert(fhr);
+            LcFsAdapter::FileHandle fhr = _fs.fileOpen(dfd->filename.c_str(), false);
+            assert(fhr != LcFsAdapter::InvalidHandle);
             readFileOffset = 0;
 
             // Loop on entries
-            while (fread(&header, sizeof(DataFileEntry), 1, fhr) == 1) {
+            while (_fs.fileRead(fhr, readFileOffset, &header, sizeof(DataFileEntry))) {
                 uint32_t valueSize    = header.valueSize;
                 uint32_t keyIndexSize = header.keyIndexSize;
                 uint32_t keySize      = header.keySize;
@@ -3884,14 +4133,15 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                 if (keyIndexSize > MaxKeyIndexQty * sizeof(KeyIndex)) {
                     log(LogLevel::Error,
                         "Cannot read the data file %s for merging: a key has too big index (byte size=%d > %" PRId64 ") at file offset %u",
-                        dfd->filename.c_str(), keyIndexSize, MaxKeyIndexQty * sizeof(KeyIndex), readFileOffset);
+                        dfd->filename.c_str(), keyIndexSize, (int64_t)(MaxKeyIndexQty * sizeof(KeyIndex)), readFileOffset);
                     break;
                 }
 
+                uint32_t dataOffset = readFileOffset + sizeof(DataFileEntry);
                 if (valueSize != DeletedEntry) {
                     uint32_t allSize = keySize + keyIndexSize + valueSize;
                     if (buf.size() < allSize) buf.resize(allSize);
-                    if (fread(buf.data(), 1, allSize, fhr) != allSize) {
+                    if (!_fs.fileRead(fhr, dataOffset, buf.data(), allSize)) {
                         log(LogLevel::Warn,
                             "Cannot read the data file %s for merging: unable to read all the bytes (%u) of the entry at file offset %u",
                             dfd->filename.c_str(), allSize, readFileOffset);
@@ -3904,7 +4154,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                     // Tombstone case
                     uint32_t allSize = keySize + keyIndexSize;
                     if (buf.size() < allSize) buf.resize(allSize);
-                    if (fread(buf.data(), 1, allSize, fhr) != allSize) {
+                    if (!_fs.fileRead(fhr, dataOffset, buf.data(), allSize)) {
                         log(LogLevel::Warn,
                             "Cannot read the data file %s for merging: unable to read all the bytes (%u) of the deleted entry at file "
                             "offset %u",
@@ -3924,13 +4174,24 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                 }
                 readFileOffset += fileIncrement;
 
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+                // On a full merge, drop tombstones entirely — no older files exist that could
+                // resurrect the key. The KeyDir entry retains valueSize=DeletedEntry, which
+                // causes get() to return EntryNotFound without touching the (now-deleted) file.
+                if (isFullMerge && valueSize == DeletedEntry) {
+                    continue;  // readFileOffset already advanced above
+                }
+#endif
+
                 // Change the write file if the size exceeds the threshold
-                if (fhw == nullptr || (writeFileOffset > 0 && writeFileOffset + fileIncrement > dataFileMaxBytes)) {
+                if (fhw == LcFsAdapter::InvalidHandle || (writeFileOffset > 0 && writeFileOffset + fileIncrement > dataFileMaxBytes)) {
                     // Move the complete compacted file as official data file
-                    if (fhw != nullptr) {
+                    if (fhw != LcFsAdapter::InvalidHandle) {
                         // Close finished data and hint written files
-                        fclose(fhw);
-                        fclose(fhhw);
+                        _fs.fileClose(fhw);
+                        _fs.fileClose(fhhw);
+                        fhw  = LcFsAdapter::InvalidHandle;
+                        fhhw = LcFsAdapter::InvalidHandle;
 
                         // If a crash occurs before the move then the .tmp is simply removed at next launch. If a crash
                         // occurs after this (atomic) renaming, then the data will be taken into account and the old
@@ -3938,12 +4199,12 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                         assert(currentDataFile);
                         log(LogLevel::Debug, "Finished compacted file %s. Removing the '%s' suffix.", currentDataFile->filename.c_str(),
                             TmpFileSuffix);
-                        [[maybe_unused]] bool isOk = osRenameFile(currentDataFile->filename + TmpFileSuffix, currentDataFile->filename);
+                        LITECASK_MAYBE_UNUSED bool isOk = _fs.fsRename((currentDataFile->filename + TmpFileSuffix).c_str(), currentDataFile->filename.c_str());
                         assert(isOk);
-                        currentDataFile->handle = osOsOpen(currentDataFile->filename, OsOpenMode::READ);
-                        assert(osIsValidHandle(currentDataFile->handle));
-                        fs::path hintFilename = fs::path(currentDataFile->filename).replace_extension(HintFileSuffix);
-                        isOk                  = osRenameFile(hintFilename.string() + TmpFileSuffix, hintFilename);
+                        currentDataFile->handle = _fs.fileOpen(currentDataFile->filename.c_str(), false);
+                        assert(currentDataFile->handle != LcFsAdapter::InvalidHandle);
+                        lcString hintFilename = lcPathReplaceExtension(currentDataFile->filename, HintFileSuffix);
+                        isOk = _fs.fsRename((hintFilename + TmpFileSuffix).c_str(), hintFilename.c_str());
                         assert(isOk);
                     }
 
@@ -3958,32 +4219,31 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                     _mxDataFiles.unlockWrite();
 
                     currentDataFile->filename = dataFilename;
-                    currentDataFile->handle =
-                        InvalidFileHandle;  // Will be opened for read only when the temporary file is complete and renamed
-                    fhw = osFopen(lcString(dataFilename) + TmpFileSuffix, "wb");
-                    if (!fhw) {
+                    currentDataFile->handle = LcFsAdapter::InvalidHandle;  // Will be opened for read only when tmp file is complete and renamed
+                    fhw = _fs.fileOpen((lcString(dataFilename) + TmpFileSuffix).c_str(), true);
+                    if (fhw == LcFsAdapter::InvalidHandle) {
                         fatalHandler("Unable to open temp data file for %s during merge file creation.", currentDataFile->filename.c_str());
                     }
-                    writeFileOffset       = 0;
-                    fs::path hintFilename = fs::path(currentDataFile->filename).replace_extension(HintFileSuffix);
-                    fhhw                  = osFopen(hintFilename.string() + TmpFileSuffix, "wb");
-                    if (!fhhw) {
+                    writeFileOffset = 0;
+                    lcString hintFilename = lcPathReplaceExtension(currentDataFile->filename, HintFileSuffix);
+                    fhhw = _fs.fileOpen((hintFilename + TmpFileSuffix).c_str(), true);
+                    if (fhhw == LcFsAdapter::InvalidHandle) {
                         fatalHandler("Unable to open temp hint file for %s during merge file creation.", currentDataFile->filename.c_str());
                     }
                 }
 
                 // Write the entry both in the data file and its hint file
                 uint8_t*      keyAndIndexes = buf.data();
-                DataFileEntry dfe{header.checksum, header.expTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
-                bool          isMergeOk = (fwrite(&dfe, sizeof(DataFileEntry), 1, fhw) == 1);
-                isMergeOk               = isMergeOk &&
-                            (fwrite(keyAndIndexes, 1, fileIncrement - sizeof(DataFileEntry), fhw) == fileIncrement - sizeof(DataFileEntry));
+                DataFileEntry dfe{header.checksum, header.createTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
+                uint32_t      payloadSize   = fileIncrement - (uint32_t)sizeof(DataFileEntry);
+                bool          isMergeOk = _fs.fileWrite(fhw, &dfe, sizeof(DataFileEntry));
+                isMergeOk = isMergeOk && _fs.fileWrite(fhw, keyAndIndexes, payloadSize);
 
-                HintFileEntry hfe{writeFileOffset, header.expTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
-                isMergeOk = isMergeOk && (fwrite(&hfe, sizeof(HintFileEntry), 1, fhhw) == 1);
-                isMergeOk = isMergeOk && (fwrite(keyAndIndexes, 1, keySize + keyIndexSize, fhhw) == keySize + keyIndexSize);
+                HintFileEntry hfe{writeFileOffset, header.createTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
+                isMergeOk = isMergeOk && _fs.fileWrite(fhhw, &hfe, sizeof(HintFileEntry));
+                isMergeOk = isMergeOk && _fs.fileWrite(fhhw, keyAndIndexes, keySize + keyIndexSize);
                 if (!isMergeOk) {
-                    fatalHandler("Write error for for file %s during merge file creation.", currentDataFile->filename.c_str());
+                    fatalHandler("Write error for file %s during merge file creation.", currentDataFile->filename.c_str());
                 }
 
                 mergeInfo.patches.push_back({(uint32_t)keyHash, entry.fileOffset, writeFileOffset, mergeInfo.fileId, currentDataFileId});
@@ -3997,24 +4257,24 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             }  // End of loop on entries
 
             _stats.mergeGainedBytes += readFileOffset - writeFileOffset;
-            fclose(fhr);
+            _fs.fileClose(fhr);
         }  // End of loop on data files to merge
 
         // Close the last merged data file
-        if (fhw != nullptr) {
+        if (fhw != LcFsAdapter::InvalidHandle) {
             // Close finished data and hint written files
-            fclose(fhw);
-            fclose(fhhw);
+            _fs.fileClose(fhw);
+            _fs.fileClose(fhhw);
 
             assert(currentDataFile);
             log(LogLevel::Debug, "Finished compacted file %s. Removing the '%s' suffix.", currentDataFile->filename.c_str(), TmpFileSuffix);
-            if (!osRenameFile(currentDataFile->filename + TmpFileSuffix, currentDataFile->filename)) {
+            if (!_fs.fsRename((currentDataFile->filename + TmpFileSuffix).c_str(), currentDataFile->filename.c_str())) {
                 fatalHandler("Unable to rename temp data file for %s during merge file creation.", currentDataFile->filename.c_str());
             }
-            currentDataFile->handle = osOsOpen(currentDataFile->filename, OsOpenMode::READ);
-            assert(osIsValidHandle(currentDataFile->handle));
-            fs::path hintFilename = fs::path(currentDataFile->filename).replace_extension(HintFileSuffix);
-            if (!osRenameFile(hintFilename.string() + TmpFileSuffix, hintFilename)) {
+            currentDataFile->handle = _fs.fileOpen(currentDataFile->filename.c_str(), false);
+            assert(currentDataFile->handle != LcFsAdapter::InvalidHandle);
+            lcString hintFilename = lcPathReplaceExtension(currentDataFile->filename, HintFileSuffix);
+            if (!_fs.fsRename((hintFilename + TmpFileSuffix).c_str(), hintFilename.c_str())) {
                 fatalHandler("Unable to rename temp hint file for %s during merge file creation.", currentDataFile->filename.c_str());
             }
         }
@@ -4024,9 +4284,10 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         _mxDataFiles.lockRead();
         for (MergeFileInfo& mergeInfo : mergeInfos) {
             const DataFile* dfd = _dataFiles[mergeInfo.fileId];
-            log(LogLevel::Debug, "Creating tag file to request removal of old data file %s.", dfd->filename.c_str());
-            FILE* tagFile = osFopen(fs::path(dfd->filename).replace_extension(ToRemoveFileSuffix), "wb");
-            fclose(tagFile);  // No content, just the file existence. Not really a problem if the tag file creation failed
+            lcString tagFilename = lcPathReplaceExtension(dfd->filename, ToRemoveFileSuffix);
+            log(LogLevel::Debug, "Creating tag file %s to request removal of old data file %s.", tagFilename.c_str(), dfd->filename.c_str());
+            LcFsAdapter::FileHandle tagFile = _fs.fileOpen(tagFilename.c_str(), true);
+            if (tagFile != LcFsAdapter::InvalidHandle) _fs.fileClose(tagFile);  // No content, just the file existence
         }
         _mxDataFiles.unlockRead();
 
@@ -4054,17 +4315,17 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             }
             _mxKeyDir.unlock();
 
-            if (osIsValidHandle(dfd->handle)) {
-                osOsClose(dfd->handle);
-                dfd->handle = InvalidFileHandle;
+            if (dfd->handle != LcFsAdapter::InvalidHandle) {
+                _fs.fileClose(dfd->handle);
+                dfd->handle = LcFsAdapter::InvalidHandle;
 
                 // Remove the files associated with this old data file. The order below matters in case of hard interruption.
                 // First remove the old data file
-                osRemoveFile(dfd->filename);
+                _fs.fsRemove(dfd->filename.c_str());
                 // Then the hint file (if it exists)
-                osRemoveFile(fs::path(dfd->filename).replace_extension(HintFileSuffix));
+                _fs.fsRemove(lcPathReplaceExtension(dfd->filename, HintFileSuffix).c_str());
                 // Then, the removal tag
-                osRemoveFile(fs::path(dfd->filename).replace_extension(ToRemoveFileSuffix));
+                _fs.fsRemove(lcPathReplaceExtension(dfd->filename, ToRemoveFileSuffix).c_str());
 
                 // Free the fileId for reuse
                 _freeDataFileIds.push_back(mergeInfo.fileId);
@@ -4246,9 +4507,13 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     {
         if (isStart) {
             log(LogLevel::Debug, "KeyDir resizing to %u entries started", newSize);
+#ifndef LITECASK_NO_THREADS
             std::unique_lock<std::mutex> lk(_upkeepMutex);
             _upkeepWork.store(true);
             _upkeepCv.notify_one();
+#else
+            _upkeepWork.store(true);
+#endif
         } else {
             log(LogLevel::Debug, "KeyDir resizing to %u entries finished%s", newSize, wasForced ? " (forced)" : "");
         }
@@ -4256,6 +4521,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
     bool requestUpKeeping()
     {
+#ifndef LITECASK_NO_THREADS
         std::unique_lock<std::mutex> lk(_upkeepMutex);
         if (_isInitialized && _upkeepWork.load() == false) {
             _upkeepWork.store(true);
@@ -4263,14 +4529,219 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             return true;
         }
         return false;
+#else
+        if (_isInitialized) { _upkeepWork.store(true); return true; }
+        return false;
+#endif
     }
 
     bool isUpkeepingOnGoing() const { return _upkeepWork.load(); }
 
-    void upkeepThreadEntry()
+    // Performs one upkeep cycle (write-buffer flush, KeyDir resize, cache upkeep, TTL expiry).
+    // On desktop this is called from the upkeep thread; on Arduino, call it from processBackground().
+    void doOneUpkeepCycle()
     {
         using namespace litecask::detail;
 
+        // Update the current date and propagate runtime policy to the KeyDir
+        updateNow();
+        _keyDir->setMaxAgeSec(_config.maxAgeSec);
+
+        // Write buffer flushing
+        uint64_t timeMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (timeMs - _upkeepLastActiveFlushedTimeMs > _config.writeBufferFlushPeriodMs) {
+            _mxActiveFile.lock();
+            _mxWriteBuffer.lockWrite();
+
+            // Flush only if no flush was performed since last check, and if there is something to flush
+            if (_activeFlushedDataOffset == _upkeepLastActiveFlushedDataOffset && _activeDataFileId == _upkeepLastActiveDataFileId &&
+                _activeDataOffset - _activeFlushedDataOffset > 0) {
+                flushWriteBufferUnlocked();
+            }
+            _upkeepLastActiveDataFileId        = _activeDataFileId;
+            _upkeepLastActiveFlushedDataOffset = _activeFlushedDataOffset;
+            _upkeepLastActiveFlushedTimeMs     = timeMs;
+            _mxWriteBuffer.unlockWrite();
+            _mxActiveFile.unlock();
+        }
+
+        // First priority: resize the key directory
+        if (_keyDir->isResizingOngoing()) {
+            log(LogLevel::Debug, "Resizing KeyDir in upkeep thread under work");
+            while (_keyDir->isResizingOngoing()) {
+                // Transfer one batch of entries at a time
+                _mxKeyDir.lock();
+                _keyDir->backgroundResizeWork(_config.upkeepKeyDirBatchSize);
+                _mxKeyDir.unlock();
+                // Give air to writer threads
+                LITECASK_YIELD();
+            }
+            log(LogLevel::Debug, "Resizing KeyDir in upkeep thread finished");
+        }
+
+        // Second priority: Value cache upkeeping
+        _valueCache->backgroundUpdateLru(_config.upkeepValueCacheBatchSize);
+        _valueCache->backgroundPreventiveEviction(_config.upkeepValueCacheBatchSize);  // Ensures a free margin
+
+        uint32_t keyDirIndex  = 0;
+        uint32_t keyHash      = 0;
+        uint32_t keySize      = 0;
+        uint32_t oldValueSize = 0;
+        uint16_t oldFileId    = 0;
+        ValueLoc oldCacheLoc  = NotStored;
+
+        // Third priority: cleaning of entries with expired TTL
+        uint32_t batchSize = _config.upkeepValueCacheBatchSize;
+        while (batchSize > 0) {
+            // Probe a KeyDir entry with expired TTL and remove the entry after checking it again under lock
+            if ((keyDirIndex = _keyDir->backgroundExpiredKeyCleaning(batchSize)) == NotStored) { continue; }
+
+            // Invalidate the entry iff valid and with an expired TTL. This time, under write lock.
+            _mxKeyDir.lock();
+            bool isReplacing = _keyDir->invalidateExpiredTtl(keyDirIndex, keyHash, keySize, oldValueSize, oldFileId, oldCacheLoc);
+            _mxKeyDir.unlock();
+
+            if (!isReplacing) { continue; }
+
+            // Remove the (potential) old value from the value cache
+            if (oldCacheLoc != NotStored && _valueCache->isEnabled()) { _valueCache->removeValue(oldCacheLoc, keyHash); }
+
+            // Update the data file statistics
+            _mxDataFiles.lockRead();
+            _dataFiles[oldFileId]->deadBytes += (uint32_t)sizeof(DataFileEntry) + oldValueSize + keySize;
+            _dataFiles[oldFileId]->deadEntries += 1;
+            _mxDataFiles.unlockRead();
+        }
+
+        // Fourth priority: enforce maxRecords cap by pruning oldest entries
+        if (_config.maxRecords > 0) {
+            uint32_t liveCount = _keyDir->size();
+            if (liveCount > _config.maxRecords) {
+                pruneOldestEntries(liveCount - _config.maxRecords);
+            }
+        }
+    }  // End of doOneUpkeepCycle
+
+    // Prune the N oldest live entries (by createTimeSec) immediately.
+    // Useful under storage pressure. Uses a fixed-size O(maxEntriesToPrune) heap scan.
+    // Returns the number of entries actually removed.
+    uint32_t pruneOldestEntries(uint32_t maxEntriesToPrune)
+    {
+        using namespace litecask::detail;
+        if (!_isInitialized || maxEntriesToPrune == 0) return 0;
+
+        updateNow();
+
+        // Scan the keydir for the oldest entries (no write lock needed during scan)
+        lcVector<std::pair<uint32_t, uint32_t>> oldest;
+        oldest.reserve(maxEntriesToPrune);
+        _keyDir->collectOldestKeyDirIndices(maxEntriesToPrune, oldest);
+
+        uint32_t pruned       = 0;
+        uint32_t keyHash      = 0;
+        uint32_t keySize      = 0;
+        uint32_t oldValueSize = 0;
+        uint16_t oldFileId    = 0;
+        ValueLoc oldCacheLoc  = NotStored;
+
+        for (auto& kv : oldest) {
+            uint32_t keyDirIndex = kv.second;
+
+            // Tombstone the entry under write lock (same pattern as age-expiry cleaning)
+            _mxKeyDir.lock();
+            bool isReplacing = _keyDir->invalidateExpiredTtl(keyDirIndex, keyHash, keySize, oldValueSize, oldFileId, oldCacheLoc);
+            _mxKeyDir.unlock();
+
+            if (!isReplacing) continue;
+            ++pruned;
+
+            // Evict from value cache if present
+            if (oldCacheLoc != NotStored && _valueCache->isEnabled()) { _valueCache->removeValue(oldCacheLoc, keyHash); }
+
+            // Account for the dead bytes in the owning data file
+            _mxDataFiles.lockRead();
+            _dataFiles[oldFileId]->deadBytes += (uint32_t)sizeof(DataFileEntry) + oldValueSize + keySize;
+            _dataFiles[oldFileId]->deadEntries += 1;
+            _mxDataFiles.unlockRead();
+        }
+
+        return pruned;
+    }
+
+    // Performs one merge cycle (select files, compact, replace).
+    // On desktop this is called from the merge thread; on Arduino, call it from processBackground().
+    void doOneMergeCycle()
+    {
+        using namespace litecask::detail;
+        log(LogLevel::Debug, "Merge process started");
+
+        // Snapshot the protected configuration
+        _mxConfig.lock();
+        Config c = _config;
+        _mxConfig.unlock();
+        ++_stats.mergeCycleQty;
+
+        // Analyze the data files to select which ones to merge, if any
+        lcVector<MergeFileInfo> mergeInfos;
+        if (isItWorthMerging(c.mergeTriggerDataFileFragmentationPercentage, c.mergeTriggerDataFileDeadByteThreshold)) {
+            selectDataFilesToMerge(c.mergeSelectDataFileFragmentationPercentage, c.mergeSelectDataFileDeadByteThreshold,
+                                   c.mergeSelectDataFileSmallSizeTheshold, mergeInfos);
+        }
+
+        if (!mergeInfos.empty()) {
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+            uint32_t totalNonActiveFiles = 0;
+            _mxDataFiles.lockRead();
+            for (uint32_t fid = 0; fid < _dataFiles.size(); ++fid) {
+                if (fid != _activeDataFileId && _dataFiles[fid]->handle != LcFsAdapter::InvalidHandle)
+                    ++totalNonActiveFiles;
+            }
+            _mxDataFiles.unlockRead();
+            bool isFullMerge = (mergeInfos.size() == totalNonActiveFiles ||
+                                (totalNonActiveFiles == 0 && mergeInfos.size() == 1));
+#endif
+            // Mandatory switch of the active file for the following reasons:
+            //  - it ensures that the previous active file can be merged, as it was potentially selected
+            //  - it ensures that the naming of the new compacted data files is unique
+            _mxActiveFile.lock();
+            lcString mergeBasename = createNewActiveDataFileUnlocked();
+            _mxActiveFile.unlock();
+
+            // Create the new compacted data files from the selected files
+            createMergedDataFiles(mergeInfos, mergeBasename, c.dataFileMaxBytes
+#if defined(LITECASK_DROP_TOMBSTONES_ON_FULL_MERGE)
+                                  , isFullMerge
+#endif
+                                  );
+
+            // Add the new data files, remove the old ones, and update the memory KeyDir
+            replaceDataFiles(mergeInfos);
+
+            ++_stats.mergeCycleWithMergeQty;
+        }
+
+        if (_someHintFilesAreMissing) {
+            // This flag is set once at database opening, so this section will be run once too
+            _someHintFilesAreMissing = false;
+            for (uint32_t fileId = 0; fileId < _dataFiles.size(); ++fileId) {
+                if (fileId == _activeDataFileId) continue;
+                const DataFile* dfd          = _dataFiles[fileId];
+                lcString        hintFilename = lcPathReplaceExtension(dfd->filename, HintFileSuffix);
+                if (dfd->handle != LcFsAdapter::InvalidHandle && !_fs.fsExists(hintFilename.c_str())) {
+                    log(LogLevel::Debug, "Creating missing hint file");
+                    createHintFile(dfd->filename, hintFilename);
+                }
+                ++_stats.hintFileCreatedQty;
+            }
+        }
+
+        _mergeWork.store(false);  // Work finished
+    }
+
+#ifndef LITECASK_NO_THREADS
+    void upkeepThreadEntry()
+    {
         // Upkeep service loop
         while (!_upkeepExit.load()) {
             // Wait for a upkeep period or explicit request
@@ -4281,83 +4752,12 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                 if (_upkeepExit.load()) continue;
                 _upkeepWork.store(false);
             }
-
-            // Update the current date
-            updateNow();
-
-            // Write buffer flushing
-            uint64_t timeMs =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (timeMs - _upkeepLastActiveFlushedTimeMs > _config.writeBufferFlushPeriodMs) {
-                _mxActiveFile.lock();
-                _mxWriteBuffer.lockWrite();
-
-                // Flush only if no flush was performed since last check, and if there is something to flush
-                if (_activeFlushedDataOffset == _upkeepLastActiveFlushedDataOffset && _activeDataFileId == _upkeepLastActiveDataFileId &&
-                    _activeDataOffset - _activeFlushedDataOffset > 0) {
-                    flushWriteBufferUnlocked();
-                }
-                _upkeepLastActiveDataFileId        = _activeDataFileId;
-                _upkeepLastActiveFlushedDataOffset = _activeFlushedDataOffset;
-                _upkeepLastActiveFlushedTimeMs     = timeMs;
-                _mxWriteBuffer.unlockWrite();
-                _mxActiveFile.unlock();
-            }
-
-            // First priority: resize the key directory
-            if (_keyDir->isResizingOngoing()) {
-                log(LogLevel::Debug, "Resizing KeyDir in upkeep thread under work");
-                while (_keyDir->isResizingOngoing()) {
-                    // Transfer one batch of entries at a time
-                    _mxKeyDir.lock();
-                    _keyDir->backgroundResizeWork(_config.upkeepKeyDirBatchSize);
-                    _mxKeyDir.unlock();
-                    // Give air to writer threads
-                    std::this_thread::yield();
-                }
-                log(LogLevel::Debug, "Resizing KeyDir in upkeep thread finished");
-            }
-
-            // Second priority: Value cache upkeeping
-            _valueCache->backgroundUpdateLru(_config.upkeepValueCacheBatchSize);
-            _valueCache->backgroundPreventiveEviction(_config.upkeepValueCacheBatchSize);  // Ensures a free margin
-
-            uint32_t keyDirIndex  = 0;
-            uint32_t keyHash      = 0;
-            uint32_t keySize      = 0;
-            uint32_t oldValueSize = 0;
-            uint16_t oldFileId    = 0;
-            ValueLoc oldCacheLoc  = NotStored;
-
-            // Third priority: cleaning of entries with expired TTL
-            uint32_t batchSize = _config.upkeepValueCacheBatchSize;
-            while (batchSize > 0) {
-                // Probe a KeyDir entry with expired TTL and remove the entry after checking it again under lock
-                if ((keyDirIndex = _keyDir->backgroundExpiredKeyCleaning(batchSize)) == NotStored) { continue; }
-
-                // Invalidate the entry iff valid and with an expired TTL. This time, under write lock.
-                _mxKeyDir.lock();
-                bool isReplacing = _keyDir->invalidateExpiredTtl(keyDirIndex, keyHash, keySize, oldValueSize, oldFileId, oldCacheLoc);
-                _mxKeyDir.unlock();
-
-                if (!isReplacing) { continue; }
-
-                // Remove the (potential) old value from the value cache
-                if (oldCacheLoc != NotStored && _valueCache->isEnabled()) { _valueCache->removeValue(oldCacheLoc, keyHash); }
-
-                // Update the data file statistics
-                _mxDataFiles.lockRead();
-                _dataFiles[oldFileId]->deadBytes += (uint32_t)sizeof(DataFileEntry) + oldValueSize + keySize;
-                _dataFiles[oldFileId]->deadEntries += 1;
-                _mxDataFiles.unlockRead();
-            }
-
+            doOneUpkeepCycle();
         }  // End of service loop
     }
 
     void mergeThreadEntry()
     {
-        using namespace litecask::detail;
         log(LogLevel::Debug, "Merge thread started");
 
         // Merge service loop
@@ -4369,71 +4769,22 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
                                   [this] { return _mergeExit.load() || _mergeWork.load(); });
                 if (_mergeExit.load()) continue;
             }
-
-            log(LogLevel::Debug, "Merge process started");
-
-            // Snapshot the protected configuration
-            _mxConfig.lock();
-            Config c = _config;
-            _mxConfig.unlock();
-            ++_stats.mergeCycleQty;
-
-            // Analyze the data files to select which ones to merge, if any
-            lcVector<MergeFileInfo> mergeInfos;
-            if (isItWorthMerging(c.mergeTriggerDataFileFragmentationPercentage, c.mergeTriggerDataFileDeadByteThreshold)) {
-                selectDataFilesToMerge(c.mergeSelectDataFileFragmentationPercentage, c.mergeSelectDataFileDeadByteThreshold,
-                                       c.mergeSelectDataFileSmallSizeTheshold, mergeInfos);
-            }
-
-            if (!mergeInfos.empty()) {
-                // Mandatory switch of the active file for the following reasons:
-                //  - it ensures that the previous active file can be merged, as it was potentially selected
-                //  - it ensures that the naming of the new compacted data files is unique
-                _mxActiveFile.lock();
-                lcString mergeBasename = createNewActiveDataFileUnlocked();
-                _mxActiveFile.unlock();
-
-                // Create the new compacted data files from the selected files
-                createMergedDataFiles(mergeInfos, mergeBasename, c.dataFileMaxBytes);
-
-                // Add the new data files, remove the old ones, and update the memory KeyDir
-                replaceDataFiles(mergeInfos);
-
-                ++_stats.mergeCycleWithMergeQty;
-            }
-
-            if (_someHintFilesAreMissing) {
-                // This flag is set once at database opening, so this section will be run once too
-                _someHintFilesAreMissing = false;
-                for (uint32_t fileId = 0; fileId < _dataFiles.size(); ++fileId) {
-                    if (fileId == _activeDataFileId) continue;
-                    const DataFile* dfd          = _dataFiles[fileId];
-                    fs::path        hintFilename = fs::path(dfd->filename).replace_extension(HintFileSuffix);
-                    if (osIsValidHandle(dfd->handle) && !fs::exists(hintFilename)) {
-                        log(LogLevel::Debug, "Merge thread started");
-                        createHintFile(dfd->filename, hintFilename);
-                    }
-                    ++_stats.hintFileCreatedQty;
-                }
-            }
-
-            _mergeWork.store(false);  // Work finished
+            doOneMergeCycle();
         }  // End of service loop
 
         log(LogLevel::Debug, "Merge thread stopped");
     }
+#endif  // !LITECASK_NO_THREADS
 
     // File cleaning before opening the data store. The cleaning instructions comes from the file extension.
     // Robustness comes from the atomic nature of some file operations (creation and renaming)
-    Status sanitizeAndCollectDataFiles(const fs::path& dbDirectory, uint64_t& maxDataFileIndex, lcVector<lcString>& baseDataFilenames)
+    Status sanitizeAndCollectDataFiles(const lcString& dbDirectory, uint64_t& maxDataFileIndex, lcVector<lcString>& baseDataFilenames)
     {
         using namespace litecask::detail;
-        fs::path dbDirectoryPath = dbDirectory / "";
+        lcString dbDirectoryPath = lcPathAddSep(dbDirectory);
 
         baseDataFilenames.clear();
         maxDataFileIndex = 1;
-        lcVector<DirEntry> entries;
-        if (!osGetDirContent(dbDirectoryPath, entries)) { return Status::CannotOpenStore; }
 
         struct OrderedDataFiles {
             lcString name;
@@ -4441,51 +4792,55 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         };
         lcVector<OrderedDataFiles> orderedDataFiles;
 
-        for (const auto& e : entries) {
-            if (e.isDir) continue;
-            fs::path entryFilename = dbDirectoryPath / e.name;
+        struct SanitizeCtx {
+            Datastore*              self;
+            const lcString*         dbDirPath;
+            lcVector<OrderedDataFiles>* ordered;
+            uint64_t*               maxIndex;
+        };
+        SanitizeCtx ctx{this, &dbDirectoryPath, &orderedDataFiles, &maxDataFileIndex};
+
+        _fs.fsListDir(dbDirectoryPath.c_str(), [](const char* name, bool isDir, void* vctx) {
+            if (isDir || !name || !name[0]) return;
+            SanitizeCtx* c            = (SanitizeCtx*)vctx;
+            lcString     entryFilename = lcPathJoin(*c->dbDirPath, name);
+            lcString     ext           = lcPathExtension(entryFilename);
 
             // Remove ".tmp" files which correspond to an unfinished merge due to a crash
-            if (entryFilename.extension() == TmpFileSuffix) {
-                log(LogLevel::Info, "Removing unfinished merge file %s", entryFilename.c_str());
-                osRemoveFile(entryFilename);
+            if (ext == TmpFileSuffix) {
+                c->self->log(LogLevel::Info, "Removing unfinished merge file %s", entryFilename.c_str());
+                c->self->_fs.fsRemove(entryFilename.c_str());
             }
 
-            // Remove ".to_remove" tag files and associated data files, which is a cleanup of redundant file not removed due to a crash
-            else if (entryFilename.extension() == ToRemoveFileSuffix) {
-                log(LogLevel::Info, "Removing old data file %s", entryFilename.replace_extension(DataFileSuffix).string().c_str());
-                // First the data file (if exists)
-                osRemoveFile(entryFilename.replace_extension(DataFileSuffix));
-                // then the hint file (if exists)
-                osRemoveFile(entryFilename.replace_extension(HintFileSuffix));
-                // and last the removal instruction
-                osRemoveFile(entryFilename.replace_extension(ToRemoveFileSuffix));
+            // Remove ".to_remove" tag files and associated data files (cleanup of redundant files not removed due to crash)
+            else if (ext == ToRemoveFileSuffix) {
+                c->self->log(LogLevel::Info, "Removing old data file %s", lcPathReplaceExtension(entryFilename, DataFileSuffix).c_str());
+                c->self->_fs.fsRemove(lcPathReplaceExtension(entryFilename, DataFileSuffix).c_str());
+                c->self->_fs.fsRemove(lcPathReplaceExtension(entryFilename, HintFileSuffix).c_str());
+                c->self->_fs.fsRemove(lcPathReplaceExtension(entryFilename, ToRemoveFileSuffix).c_str());
             }
 
             // Remove standalone hint files
-            else if (entryFilename.extension() == HintFileSuffix &&
-                     osGetFileSize(fs::path(entryFilename).replace_extension(DataFileSuffix)) <= 0) {
-                osRemoveFile(entryFilename);
+            else if (ext == HintFileSuffix &&
+                     c->self->_fs.fsPathSize(lcPathReplaceExtension(entryFilename, DataFileSuffix).c_str()) <= 0) {
+                c->self->_fs.fsRemove(entryFilename.c_str());
             }
 
             // Remove zero sized data files
-            else if (entryFilename.extension() == DataFileSuffix && osGetFileSize(entryFilename) == 0) {
-                log(LogLevel::Info, "Removing zero size data file %s", entryFilename.c_str());
-                osRemoveFile(entryFilename);
+            else if (ext == DataFileSuffix && c->self->_fs.fsPathSize(entryFilename.c_str()) == 0) {
+                c->self->log(LogLevel::Info, "Removing zero size data file %s", entryFilename.c_str());
+                c->self->_fs.fsRemove(entryFilename.c_str());
             }
 
             // List the data files
-            else if (entryFilename.extension() == DataFileSuffix) {
-                // Get the data file number as "double" (decimals created by merge process), as their order matters
-                double fileNumber = strtod(entryFilename.stem().string().c_str(), nullptr);
+            else if (ext == DataFileSuffix) {
+                double fileNumber = strtod(lcPathStem(entryFilename).c_str(), nullptr);
                 if (fileNumber > 0.) {
-                    // Store the data file basename in the list
-                    orderedDataFiles.push_back({entryFilename.replace_extension("").string(), fileNumber});
-                    // Get the highest file number
-                    if ((uint64_t)fileNumber > maxDataFileIndex) { maxDataFileIndex = (uint64_t)fileNumber; }
+                    c->ordered->push_back({lcPathReplaceExtension(entryFilename, ""), fileNumber});
+                    if ((uint64_t)fileNumber > *c->maxIndex) { *c->maxIndex = (uint64_t)fileNumber; }
                 }
             }
-        }
+        }, &ctx);
 
         // Fill the output list of ordered data files (oldest data files first)
         std::sort(orderedDataFiles.begin(), orderedDataFiles.end(),
@@ -4496,24 +4851,27 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         return Status::Ok;
     }
 
-    bool createHintFile(const lcString& readDataFilename, const fs::path& writeHintFilename)
+    bool createHintFile(const lcString& readDataFilename, const lcString& writeHintFilename)
     {
         using namespace litecask::detail;
         log(LogLevel::Info, "Creating hint file for %s", readDataFilename.c_str());
 
-        // We use fopen/fread/fwrite here because of standard usage and the provided buffering
-        FILE* fhr = osFopen(readDataFilename, "rb");
-        assert(fhr);
-        FILE* fhw = osFopen(writeHintFilename.string() + TmpFileSuffix, "wb");
-        assert(fhw);
+        lcString tmpFilename = writeHintFilename + TmpFileSuffix;
+
+        LcFsAdapter::FileHandle fhr = _fs.fileOpen(readDataFilename.c_str(), false);
+        if (fhr == LcFsAdapter::InvalidHandle) return false;
+        LcFsAdapter::FileHandle fhw = _fs.fileOpen(tmpFilename.c_str(), true);
+        if (fhw == LcFsAdapter::InvalidHandle) { _fs.fileClose(fhr); return false; }
 
         DataFileEntry     header;
         lcVector<uint8_t> buf(1024);
         bool              isOk          = true;
+        uint32_t          readOffset    = 0;
         uint32_t          fileOffset    = 0;
         uint32_t          fileIncrement = 0;
 
-        while (fread(&header, sizeof(DataFileEntry), 1, fhr) == 1) {
+        while (_fs.fileRead(fhr, readOffset, &header, sizeof(DataFileEntry))) {
+            readOffset += sizeof(DataFileEntry);
             uint32_t keySize      = header.keySize;
             uint32_t keyIndexSize = header.keyIndexSize;
             uint32_t valueSize    = header.valueSize;
@@ -4528,19 +4886,21 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             if (keyIndexSize > MaxKeyIndexQty * sizeof(KeyIndex)) {
                 log(LogLevel::Error, "Cannot create the hint file for %s: a key has too big index (byte size=%d > %" PRId64 ")",
                     readDataFilename.c_str(), keyIndexSize, MaxKeyIndexQty * sizeof(KeyIndex));
+                isOk = false;
                 break;
             }
 
             if (valueSize == DeletedEntry) {
                 // Tombstone case (no key index stored)
                 if (buf.size() < keySize) buf.resize(keySize);
-                if (fread(buf.data(), 1, keySize, fhr) != keySize) {
+                if (!_fs.fileRead(fhr, readOffset, buf.data(), keySize)) {
                     log(LogLevel::Error,
                         "Cannot create the hint file for %s: unable to read all the bytes (%d) of the deleted key at file offset %u",
                         readDataFilename.c_str(), keySize, fileOffset);
                     isOk = false;
                     break;
                 }
+                readOffset   += keySize;
                 keyIndexSize  = 0;
                 fileIncrement = sizeof(DataFileEntry) + keySize;
             }
@@ -4548,21 +4908,23 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             else {
                 uint32_t allSize = keySize + keyIndexSize + valueSize;
                 if (buf.size() < allSize) buf.resize(allSize);
-                if (fread(buf.data(), 1, allSize, fhr) != allSize) {
+                if (!_fs.fileRead(fhr, readOffset, buf.data(), allSize)) {
                     log(LogLevel::Error,
                         "Cannot create the hint file for %s: unable to read all the bytes (%d) of the key and value at file offset %u",
                         readDataFilename.c_str(), allSize, fileOffset);
                     isOk = false;
                     break;
                 }
+                readOffset   += allSize;
                 fileIncrement = (uint32_t)sizeof(DataFileEntry) + allSize;
             }
 
-            HintFileEntry hfe{fileOffset, header.expTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
-            if (fwrite(&hfe, sizeof(HintFileEntry), 1, fhw) != 1 ||
-                fwrite(buf.data(), 1, keySize + keyIndexSize, fhw) != keySize + keyIndexSize) {
+            HintFileEntry hfe{fileOffset, header.createTimeSec, valueSize, (uint16_t)keySize, (uint8_t)keyIndexSize, 0};
+            uint32_t      hfeSize = sizeof(HintFileEntry) + keySize + keyIndexSize;
+            if (!_fs.fileWrite(fhw, &hfe, sizeof(HintFileEntry)) ||
+                !_fs.fileWrite(fhw, buf.data(), keySize + keyIndexSize)) {
                 log(LogLevel::Error, "Cannot create the hint file for %s: unable to write the hint entry (size=%" PRId64 ")",
-                    readDataFilename.c_str(), sizeof(HintFileEntry) + keySize + keyIndexSize);
+                    readDataFilename.c_str(), (int64_t)hfeSize);
                 isOk = false;
                 break;
             }
@@ -4570,11 +4932,11 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             fileOffset += fileIncrement;
         }
 
-        fclose(fhw);
-        fclose(fhr);
+        _fs.fileClose(fhw);
+        _fs.fileClose(fhr);
 
         if (isOk) {
-            [[maybe_unused]] bool isRenamingOk = osRenameFile(writeHintFilename.string() + TmpFileSuffix, writeHintFilename);
+            LITECASK_MAYBE_UNUSED bool isRenamingOk = _fs.fsRename(tmpFilename.c_str(), writeHintFilename.c_str());
             assert(isRenamingOk);
         }
         return isOk;
@@ -4589,23 +4951,25 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
         keyEntries.clear();
         loadArena.reset();
 
-        // We use fopen/fread/fwrite here because of standard usage and the provided buffering
-        int64_t fileSize = osGetFileSize(hintFilename);
+        // Load the hint file using the adapter
+        int64_t fileSize = _fs.fsPathSize(hintFilename.c_str());
         if (fileSize <= 0) { return false; }
-        FILE* fh = osFopen(hintFilename, "rb");
-        if (!fh) { return false; }
+        LcFsAdapter::FileHandle fh = _fs.fileOpen(hintFilename.c_str(), false);
+        if (fh == LcFsAdapter::InvalidHandle) { return false; }
 
         // Loading fully the hint file in one call, as we need anyway the key and keyindexes
-        uint8_t* buf = loadArena.allocate(fileSize);
+        uint8_t* buf = loadArena.allocate((uint32_t)fileSize);
         assert(buf && "The hint file is too big");
-        size_t readSize = fread(buf, 1, fileSize, fh);
-        fclose(fh);
+        bool readOk = _fs.fileRead(fh, 0, buf, (uint32_t)fileSize);
+        _fs.fileClose(fh);
+        if (!readOk) { return false; }
 
         HintFileEntry header;
-        bool          isOk       = true;
-        size_t        readOffset = 0;
+        bool          isOk           = true;
+        size_t        readOffset     = 0;
+        size_t        readSizeActual = (size_t)fileSize;
 
-        while (isOk && readOffset + sizeof(HintFileEntry) < readSize) {
+        while (isOk && readOffset + sizeof(HintFileEntry) < readSizeActual) {
             // Copy due to uncontrolled alignment
             memcpy(&header, &buf[readOffset], sizeof(HintFileEntry));
 
@@ -4630,7 +4994,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             }
 
             size_t entrySize = sizeof(HintFileEntry) + (int)header.keySize + (int)header.keyIndexSize;
-            if (readOffset + entrySize > readSize) {
+            if (readOffset + entrySize > readSizeActual) {
                 log(LogLevel::Warn, "The hint file %s is corrupted", hintFilename.c_str());
                 break;  // End of file reached (and corrupted last entry)
             }
@@ -4640,7 +5004,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
             // Note: the key and keyIndexes pointers are persistent in the memory arena (until it is reset)
             // The changeCounter initialized with the readOffset is to provide some spreading for the initial value
-            keyEntries.push_back({{header.expTimeSec, header.valueSize, NotStored, header.fileOffset, fileId, header.keySize,
+            keyEntries.push_back({{header.createTimeSec, header.valueSize, NotStored, header.fileOffset, fileId, header.keySize,
                                    header.keyIndexSize, (uint8_t)readOffset},
                                   (uint32_t)keyHash,
                                   key,
@@ -4659,18 +5023,20 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
 
         keyEntries.clear();
 
-        // We use fopen/fread/fwrite here because of the provided buffering and sequential reading
-        FILE* fh = osFopen(dataFilename, "rb");
-        if (!fh) return false;
+        // Load the data file using the adapter (sequential read tracked via readOffset)
+        LcFsAdapter::FileHandle fh = _fs.fileOpen(dataFilename.c_str(), false);
+        if (fh == LcFsAdapter::InvalidHandle) return false;
 
         DataFileEntry     header;
         lcVector<uint8_t> buf;
         bool              isOk          = true;
         uint32_t          fileOffset    = 0;
+        uint32_t          readOffset    = 0;
         uint64_t          valueHash     = 0;
         uint32_t          fileIncrement = 0;
 
-        while (isOk && fread(&header, sizeof(DataFileEntry), 1, fh) == 1) {
+        while (isOk && _fs.fileRead(fh, readOffset, &header, sizeof(DataFileEntry))) {
+            readOffset += sizeof(DataFileEntry);
             uint32_t keySize      = header.keySize;
             uint32_t keyIndexSize = header.keyIndexSize;
             uint32_t valueSize    = header.valueSize;
@@ -4696,27 +5062,30 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             }
 
             if (valueSize != DeletedEntry) {
-                if (buf.size() < keySize + keyIndexSize + valueSize) buf.resize(keySize + keyIndexSize + valueSize);
-                if (fread(buf.data(), 1, keySize + keyIndexSize + valueSize, fh) != keySize + keyIndexSize + valueSize) {
+                uint32_t totalSize = keySize + keyIndexSize + valueSize;
+                if (buf.size() < totalSize) buf.resize(totalSize);
+                if (!_fs.fileRead(fh, readOffset, buf.data(), totalSize)) {
                     log(LogLevel::Warn,
                         "Cannot load the data file %s: unable to read all the bytes (%u) of the entry at file offset %u. May be last entry "
                         "not fully written...",
-                        dataFilename.c_str(), keySize + keyIndexSize + valueSize, fileOffset);
+                        dataFilename.c_str(), totalSize, fileOffset);
                     break;
                 }
+                readOffset   += totalSize;
                 valueHash     = LITECASK_HASH_FUNC(&buf[keySize], valueSize);
-                fileIncrement = (uint32_t)sizeof(DataFileEntry) + keySize + keyIndexSize + valueSize;
+                fileIncrement = (uint32_t)sizeof(DataFileEntry) + totalSize;
             }
 
             else {
                 if (buf.size() < keySize) buf.resize(keySize);
-                if (fread(buf.data(), 1, keySize, fh) != keySize) {
+                if (!_fs.fileRead(fh, readOffset, buf.data(), keySize)) {
                     log(LogLevel::Warn,
                         "Cannot load the data file %s: unable to read all the bytes (%u) of the deleted  entry at file offset %u. May be "
                         "last entry not fully written...",
                         dataFilename.c_str(), keySize, fileOffset);
                     break;
                 }
+                readOffset   += keySize;
                 valueHash     = 0;
                 keyIndexSize  = 0;  // No key index shall be stored for tombstones
                 fileIncrement = sizeof(DataFileEntry) + keySize;
@@ -4737,7 +5106,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             }
             // The changeCounter initialized with the checksum is to provide some spreading for the initial value
             keyEntries.push_back(
-                {{header.expTimeSec, valueSize, NotStored, fileOffset, fileId, (uint16_t)keySize, (uint8_t)keyIndexSize, (uint8_t)checksum},
+                {{header.createTimeSec, valueSize, NotStored, fileOffset, fileId, (uint16_t)keySize, (uint8_t)keyIndexSize, (uint8_t)checksum},
                  (uint32_t)keyHash,
                  key,
                  keyIndexes});
@@ -4745,7 +5114,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             fileOffset += fileIncrement;
         }
 
-        fclose(fh);
+        _fs.fileClose(fh);
         return isOk;
     }
 
@@ -4753,12 +5122,17 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     {
         assert(_activeDataOffset >= _activeFlushedDataOffset);
         if (_activeDataOffset - _activeFlushedDataOffset > 0) {
-            lcOsFileHandle fh = _dataFiles[_activeDataFileId]->handle;
-            assert(osIsValidHandle(fh));
-            if (!osOsWrite(fh, _writeBuffer.data(), _activeDataOffset - _activeFlushedDataOffset)) {
-                fatalHandler("flushWriteBufferUnlocked: Unable to flush the write buffer (size=%d)",
-                             _activeDataOffset - _activeFlushedDataOffset);
+            LcFsAdapter::FileHandle fh = _dataFiles[_activeDataFileId]->handle;
+            assert(fh != LcFsAdapter::InvalidHandle);
+            uint32_t writeSize = _activeDataOffset - _activeFlushedDataOffset;
+            if (!_fs.fileWrite(fh, _writeBuffer.data(), writeSize)) {
+                fatalHandler("flushWriteBufferUnlocked: Unable to flush the write buffer (size=%d)", writeSize);
             }
+            // Sync to flash so data survives a power-loss.  On LittleFS (and
+            // most embedded filesystems) fileWrite() only fills a RAM buffer;
+            // fileFlush() calls lfs_file_sync() which commits the journal to
+            // flash.  Without this, any unflushed data is lost on power-loss.
+            _fs.fileFlush(fh);
             _activeFlushedDataOffset = _activeDataOffset;
         }
     }
@@ -4783,37 +5157,50 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     void defaultLogHandler(LogLevel level, const char* message, bool closeDbNotification) const
     {
         constexpr const char* levelStr[5] = {"[debug]", "[info ]", "[warn ]", "[error]", "[FATAL]"};
+#if !defined(ARDUINO)
         static FILE*          fileHandle  = nullptr;
+#else
+        static void*          fileHandle  = nullptr;  // Unused on Arduino; kept for uniform logic
+#endif
 
         // Log file management
         if (closeDbNotification) {
+#if !defined(ARDUINO)
             if (fileHandle) {
                 fclose(fileHandle);
                 fileHandle = nullptr;
             }
+#endif
             return;
         }
         if (!fileHandle) {
             if (!_directory.empty()) {
                 // Manage big log files (at open time only)
-                if (osGetFileSize(_directory / "litecask.log") > _maxLogFileBytes) {
+                lcString logPath = lcPathJoin(_directory, "litecask.log");
+                if (_fs.fsPathSize(logPath.c_str()) > _maxLogFileBytes) {
                     // Return status is ignored on purpose, as files may not exist
-                    osRenameFile(_directory / "litecask4.log", _directory / "litecask5.log");
-                    osRenameFile(_directory / "litecask3.log", _directory / "litecask4.log");
-                    osRenameFile(_directory / "litecask2.log", _directory / "litecask3.log");
-                    osRenameFile(_directory / "litecask1.log", _directory / "litecask2.log");
-                    osRenameFile(_directory / "litecask.log", _directory / "litecask1.log");
+                    _fs.fsRename(lcPathJoin(_directory, "litecask4.log").c_str(), lcPathJoin(_directory, "litecask5.log").c_str());
+                    _fs.fsRename(lcPathJoin(_directory, "litecask3.log").c_str(), lcPathJoin(_directory, "litecask4.log").c_str());
+                    _fs.fsRename(lcPathJoin(_directory, "litecask2.log").c_str(), lcPathJoin(_directory, "litecask3.log").c_str());
+                    _fs.fsRename(lcPathJoin(_directory, "litecask1.log").c_str(), lcPathJoin(_directory, "litecask2.log").c_str());
+                    _fs.fsRename(logPath.c_str(),                                  lcPathJoin(_directory, "litecask1.log").c_str());
                 }
-                // Create / append the current log file
-                fileHandle = osFopen(_directory / "litecask.log", "a");
+                // Create / append the current log file using stdio (log is desktop-only when fileHandle is used)
+#if !defined(ARDUINO)
+                fileHandle = fopen(logPath.c_str(), "a");
+#endif
             }
             if (!fileHandle) { return; }
         }
 
+#if defined(ARDUINO)
+        //printf("[%s.%03d] %s %s\n", dateStr.c_str(), (int)(dateMs % 1000), levelStr[(int)level], message);
+        printf("[litecask] %s %s\n", levelStr[(int)level], message);
+#else
         auto        now     = std::chrono::system_clock::now();
         std::time_t nowDate = std::chrono::system_clock::to_time_t(now);
         std::string dateStr(32, '\0');
-        std::strftime(dateStr.data(), dateStr.size(), "%Y-%m-%d %H:%M:%S", std::localtime(&nowDate));
+        std::strftime(&dateStr[0], dateStr.size(), "%Y-%m-%d %H:%M:%S", std::localtime(&nowDate));
         uint64_t dateMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 
         if (fprintf(fileHandle, "[%s.%03d] %s %s\n", dateStr.c_str(), (int)(dateMs % 1000), levelStr[(int)level], message) < 0) {
@@ -4821,6 +5208,7 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
             fclose(fileHandle);
             fileHandle = nullptr;
         }
+#endif
     }
 
     void LITECASK_PRINTF_CHECK(3, 4) log(LogLevel level, LITECASK_PRINTF_FORMAT_STRING const char* format, ...)
@@ -4888,8 +5276,8 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     uint32_t                    _activeDataOffset        = 0;
     uint32_t                    _activeFlushedDataOffset = 0;  // Last "write buffer" write on disk
     uint16_t                    _activeDataFileId        = 0xFFFF;
-    uint64_t                    _dataFileMaxBytes        = 100'000'000;  // Copied from the config for efficiency in multithread environment
-    int64_t                     _maxLogFileBytes         = 10'000'000;
+    uint64_t                    _dataFileMaxBytes        = 100000000UL;  // Copied from the config for efficiency in multithread environment
+    int64_t                     _maxLogFileBytes         = 10000000L;
 
     alignas(detail::CpuCacheLine) mutable detail::RWLock _mxDataFiles;    // lockRead: using _dataFiles, lockWrite: data files changes
     alignas(detail::CpuCacheLine) mutable detail::RWLock _mxWriteBuffer;  // lock for using the current write buffer
@@ -4898,20 +5286,24 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     alignas(detail::CpuCacheLine) mutable std::mutex _mxKeyDir;           // lock for writing the hashmap
     alignas(detail::CpuCacheLine) mutable std::mutex _mxConfig;           // lock for reading or writing the config
 
-    // Control of merge operations thread. May be long operations
+    // Control of merge operations
+    bool                    _someHintFilesAreMissing = false;
+#ifndef LITECASK_NO_THREADS
     std::thread             _mergeThread;
     std::mutex              _mergeMutex;
     std::condition_variable _mergeCv;
-    std::atomic<bool>       _mergeWork               = false;
-    std::atomic<bool>       _mergeExit               = false;
-    bool                    _someHintFilesAreMissing = false;
+#endif
+    std::atomic<bool>       _mergeWork               {false};
+    std::atomic<bool>       _mergeExit               {false};
 
-    // Control of upkeep operations thread (KeyDir resizing, cache queues, ...). Fine granularity
+    // Control of upkeep operations (KeyDir resizing, cache queues, ...)
+#ifndef LITECASK_NO_THREADS
     std::thread             _upkeepThread;
     std::mutex              _upkeepMutex;
     std::condition_variable _upkeepCv;
-    std::atomic<bool>       _upkeepWork                        = false;
-    std::atomic<bool>       _upkeepExit                        = false;
+#endif
+    std::atomic<bool>       _upkeepWork                        {false};
+    std::atomic<bool>       _upkeepExit                        {false};
     uint64_t                _upkeepLastActiveFlushedTimeMs     = 0;
     uint32_t                _upkeepLastActiveFlushedDataOffset = detail::NotStored;
     uint16_t                _upkeepLastActiveDataFileId        = 0xFFFF;
@@ -4923,9 +5315,14 @@ class Datastore  // NOLINT(clang-analyzer-optin.performance.Padding)  Padding is
     std::function<void(LogLevel, const char*, bool)> _logHandler;
     std::function<uint32_t()>                        _getTestTime;
 
+    LcFsAdapter       _fs;
     Config            _config;
-    fs::path          _directory;
+    lcString          _directory;
     DatastoreCounters _stats;
+
+    // CBA
+    uint64_t _upkeepLastTimeMs = 0;
+    uint64_t _mergeLastTimeMs = 0;
 };
 
 }  // namespace litecask
